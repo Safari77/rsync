@@ -5,12 +5,19 @@
 Only the current release of the software is actively supported.  If you need
 help backporting fixes into an older release, feel free to ask.
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-Email your vulnerability information to rsync's maintainer:
+Report suspected vulnerabilities privately through
+[GitHub's reporting form](https://github.com/RsyncProject/rsync/security/advisories/new).
+If GitHub cannot be used, email
+[rsync.project@gmail.com](mailto:rsync.project@gmail.com).
 
-  Rsync Project <rsync.project@gmail.com>
+Include the affected version, relevant configuration, a reproducer and the
+security impact. Do not post vulnerability details in public issues, pull
+requests or mailing lists.
 
+We also track email reports in private GitHub advisories. Please discuss
+publication with us first so we can investigate and release a fix.
 
 ## Approach to platform residuals
 
@@ -392,11 +399,9 @@ The following are documented as out of scope for this release:
   whose parent component is *raced* from a directory to a symlink mid-resolution
   can still slip past confinement that is anchored at the process CWD (e.g. the
   sender's content open), because the descriptor is not bound to the original
-  inode.  The parent-component symlink-race tests are therefore not enforced on
-  Cygwin (see `RSYNC_EXPECT_SKIPPED` in `.github/workflows/cygwin-build.yml` and
-  the Cygwin-only xfail in `symlink-race-source_test.py`).  Cygwin is a
-  development/interoperability target, not a privilege boundary host, so this is
-  accepted for this release.
+  inode.  We therefore report `dirfd_pinning` as unsupported on Cygwin and
+  treat Cygwin as an interoperability target rather than a privilege-boundary
+  platform.
 
 * On a platform with no `mknodat()` at all -- macOS before 13 is the
   supported example, where `mknod()` and `mkfifo()` exist but neither
