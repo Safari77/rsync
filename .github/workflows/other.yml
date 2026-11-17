@@ -40,12 +40,10 @@ jobs:
           persist-credentials: false
       - name: Install Cygwin
         run: .github/scripts/install-cygwin.ps1
-      - name: Install CommonMark
-        run: bash -c 'python3 -mpip install --user commonmark'
       - name: Platform
         run: bash -c 'python3 -S .github/scripts/check-platform.py cygwin --arch x86_64'
       - name: Configure
-        run: bash -c './configure --with-rrsync'
+        run: bash -c './configure --disable-md2man --with-rrsync'
       - name: Build
         id: build
         run: bash -c 'make check-progs'
@@ -115,7 +113,9 @@ jobs:
         uses: vmactions/solaris-vm@87d3c436511cef802cd1637f86f73b1a97715c8c # v1.4.1
         with:
           release: '11.4'
-          cache-after-prepare: true
+          # v1.4.1 leaves its documented false default unset.
+          sync-time: 'false'
+          cache-after-prepare: false
           prepare: |
             pkg install bash automake gnu-m4 pkg://solaris/runtime/python-35 autoconf gcc git
           run: python3 -S .github/scripts/guest.py solaris
