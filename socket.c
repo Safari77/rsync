@@ -25,10 +25,10 @@
  * emulate it using the KAME implementation. */
 
 #include "rsync.h"
+#include <limits.h>
 #include <poll.h>
 #include "itypes.h"
 #include "ifuncs.h"
-#include <stdatomic.h> /* C11 lock-free atomics for the SIGCHLD event ring */
 #ifdef HAVE_NETINET_IN_SYSTM_H
 #include <netinet/in_systm.h>
 #endif
@@ -43,45 +43,9 @@ extern int default_af_hint;
 extern int connect_timeout;
 extern int pid_file_fd;
 
-extern int module_id;
-
-static void sig_pause(void)
-{
-	sigset_t ss;
-
-	sigemptyset(&ss);
-	sigsuspend(&ss);
-}
-
-static void sig_block(int sig)
-{
-	sigset_t ss;
-
-	sigemptyset(&ss);
-	sigaddset(&ss,sig);
-	sigprocmask(SIG_BLOCK,&ss,(sigset_t *) 0);
-}
-
-static void sig_unblock(int sig)
-{
-	sigset_t ss;
-
-	sigemptyset(&ss);
-	sigaddset(&ss,sig);
-	sigprocmask(SIG_UNBLOCK,&ss,(sigset_t *) 0);
-}
-
-static void sig_catch(int sig, void (*f)(int))
-{
-	struct sigaction sa;
-
-	sa.sa_handler = f;
-	sa.sa_flags = (sig == SIGCHLD) ? SA_NOCLDSTOP : 0;
-	sigemptyset(&sa.sa_mask);
-	sigaction(sig,&sa,(struct sigaction *) 0);
-}
-
-#define sig_uncatch(s) (sig_catch(s, SIG_DFL))
+#ifdef HAVE_SIGACTION
+static struct sigaction sigact;
+#endif
 
 static int sock_exec(const char *prog);
 static char *shell_quote_connect_host(const char *host);
@@ -107,8 +71,8 @@ static int establish_proxy_connection(int fd, char *host, int port, char *proxy_
 	}
 
 	if (proxy_user && proxy_pass) {
-		stringjoin(buffer, PROXY_BUF_SIZE,
-			 proxy_user, ":", proxy_pass, NULL);
+		const char *const parts[] = { proxy_user, ":", proxy_pass };
+		stringjoin(buffer, PROXY_BUF_SIZE, parts, sizeof parts / sizeof parts[0]);
 		len = strlen(buffer);
 
 		if ((len*8 + 5) / 6 >= PROXY_BUF_SIZE - 3) {
@@ -464,7 +428,7 @@ int open_socket_out(char *host, int port, const char *bind_addr, int af_hint)
 			continue;
 		}
 		if (connect_timeout > 0) {
-			sig_catch(SIGALRM, contimeout_handler);
+			SIGACTION(SIGALRM, contimeout_handler);
 			alarm(connect_timeout);
 		}
 
@@ -717,121 +681,26 @@ int is_a_socket(int fd)
 	return getsockopt(fd, SOL_SOCKET, SO_TYPE, (char *)&v, &l) == 0;
 }
 
-/* Count of live child (per-connection) server processes.  It is bumped in
- * the (single-threaded) accept loop and decremented in the SIGCHLD handler,
- * so it must be a type that can be touched atomically with respect to a
- * signal.  The accept loop keeps SIGCHLD blocked while it reads/writes this
- * value and around the sigsuspend() capacity gate, which is what closes the
- * lost-wakeup race -- the ring buffer below does NOT replace that discipline. */
-static volatile sig_atomic_t numchildren;
-
-/* ---------------------------
- * Lock-free single-producer / single-consumer ring for child-exit events.
- *
- * Producer: sigchld_handler() (async-signal context).  It must only do
- *   async-signal-safe work, so it may not call rprintf()/stdio/malloc.  It is
- *   limited to waitpid(), a decrement of the sig_atomic_t counter, and
- *   lock-free atomic loads/stores -- all of which are permitted in a signal
- *   handler by C11 7.14.1.1p5 (the atomics are async-signal-safe only because
- *   they are lock-free; see the assert in start_accept_loop()).
- *
- * Consumer: drain_child_events(), called from the accept loop in normal
- *   context, where rprintf() is safe.
- *
- * head is written only by the producer, tail only by the consumer.  Both are
- * free-running counters (masked only when indexing) so that "empty" is
- * head==tail and "full" is head-tail==SIZE, with correct behavior across
- * unsigned wraparound.
- * --------------------------- */
-#define CHILD_EVENT_RING_SIZE 256u             /* must be a power of two */
-#define CHILD_EVENT_RING_MASK (CHILD_EVENT_RING_SIZE - 1u)
-/* head-tail masking and the head-tail<SIZE full test both require a power of two. */
-#if (CHILD_EVENT_RING_SIZE & CHILD_EVENT_RING_MASK) != 0
-#error CHILD_EVENT_RING_SIZE must be a power of two
-#endif
-
-struct child_event {
-	pid_t pid;
-	int status;
-};
-
-static struct child_event child_event_ring[CHILD_EVENT_RING_SIZE];
-static atomic_size_t child_event_head; /* producer cursor (SIGCHLD handler) */
-static atomic_size_t child_event_tail; /* consumer cursor (accept loop)     */
-
-static void printstatus(void)
-{
-	rprintf(FINFO, "%d/%d childs\n", (int)numchildren, lp_max_connections(module_id));
-}
-
-/* Consumer side: log and discard every queued child-exit event.  Runs in the
- * accept loop (normal context), so rprintf() is safe here. */
-static void drain_child_events(void)
-{
-	size_t tail = atomic_load_explicit(&child_event_tail, memory_order_relaxed);
-	size_t head = atomic_load_explicit(&child_event_head, memory_order_acquire);
-
-	while (tail != head) {
-		struct child_event ev = child_event_ring[tail & CHILD_EVENT_RING_MASK];
-		/* Publish the freed slot to the producer before doing any slow,
-		 * lock-taking work (rprintf). */
-		atomic_store_explicit(&child_event_tail, ++tail, memory_order_release);
-
-		if (WIFSIGNALED(ev.status)) {
-			rprintf(FINFO, "child %d killed by signal %d\n",
-				(int)ev.pid, WTERMSIG(ev.status));
-		} else {
-			rprintf(FINFO, "child %d exited with status %d\n",
-				(int)ev.pid, WEXITSTATUS(ev.status));
-		}
-	}
-}
 
 static void sigchld_handler(UNUSED(int val))
 {
-	int wstat;
-	pid_t pid;
-
-	/* Reap every child that has exited.  We do NOT log here: rprintf() is
-	 * not async-signal-safe.  Instead we hand each exit status to the
-	 * consumer via the lock-free ring and let the accept loop log it. */
-	while ((pid = waitpid(-1, &wstat, WNOHANG)) > 0) {
-		size_t head = atomic_load_explicit(&child_event_head, memory_order_relaxed);
-		size_t tail = atomic_load_explicit(&child_event_tail, memory_order_acquire);
-
-		if (head - tail < CHILD_EVENT_RING_SIZE) { /* room available */
-			child_event_ring[head & CHILD_EVENT_RING_MASK].pid = pid;
-			child_event_ring[head & CHILD_EVENT_RING_MASK].status = wstat;
-			atomic_store_explicit(&child_event_head, head + 1, memory_order_release);
-		}
-		/* If the ring is full we drop the log line only; the reap and the
-		 * count decrement below still happen, so the connection limit stays
-		 * correct.  A full 256-slot ring means 256 children exited between
-		 * two accept-loop iterations, which won't happen in practice. */
-
-		if (numchildren)
-			--numchildren;
-	}
-
+#ifdef WNOHANG
+	while (waitpid(-1, NULL, WNOHANG) > 0) {}
+#endif
 #ifndef HAVE_SIGACTION
 	signal(SIGCHLD, sigchld_handler);
 #endif
 }
 
+
 void start_accept_loop(int port, int (*fn)(int, int))
 {
-	int max_connections;
 	struct pollfd *pfds;
 	int *sp, nsp, i;
 
-	/* The SIGCHLD producer stores into the ring from async-signal context,
-	 * which C only permits for lock-free atomics.  Verify that assumption
-	 * once at startup rather than silently corrupting state on an exotic
-	 * platform where size_t atomics are emulated with a lock. */
-	if (!atomic_is_lock_free(&child_event_head)) {
-		rprintf(FERROR, "internal error: size_t atomics are not lock-free on this platform\n");
-		exit_cleanup(RERR_UNSUPPORTED);
-	}
+#ifdef HAVE_SIGACTION
+	sigact.sa_flags = SA_NOCLDSTOP;
+#endif
 
 	/* open an incoming socket */
 	sp = open_socket_in(SOCK_STREAM, port, bind_address, default_af_hint);
@@ -859,13 +728,6 @@ void start_accept_loop(int port, int (*fn)(int, int))
 		pfds[i].revents = 0;
 	}
 
-	sig_block(SIGCHLD);
-#ifndef HAVE_SIGACTION
-	signal(SIGCHLD, sigchld_handler);
-#else
-	sig_catch(SIGCHLD, sigchld_handler);
-#endif
-
 	/* now accept incoming connections - forking a new process
 	 * for each incoming connection */
 	while (1) {
@@ -879,32 +741,11 @@ void start_accept_loop(int port, int (*fn)(int, int))
 		 * forever */
 		logfile_close();
 
-		/* This counter mechanism enforces a single GLOBAL cap on the
-		 * number of live child servers, taken from the global "max
-		 * connections" value (module_id is -1 in the listener, so the
-		 * per-module value is not visible here and is not honored by
-		 * this mechanism).  A value <= 0 means "no limit" -- matching the
-		 * historical claim_connection() semantics where 0 == unlimited --
-		 * so we must NOT gate in that case or the daemon would block
-		 * forever without ever accepting a connection. */
-		max_connections = lp_max_connections(module_id);
-		if (max_connections > 0) {
-			while (numchildren >= max_connections)
-				sig_pause();
-		}
-
-		/* Log any child exits the SIGCHLD handler queued for us.  Safe
-		 * here (normal context); the handler itself never calls stdio. */
-		drain_child_events();
-
 		for (i = 0; i < nsp; i++)
 			pfds[i].revents = 0;
-		sig_unblock(SIGCHLD);
-		if (poll(pfds, nsp, -1) < 1) {
-			sig_block(SIGCHLD);
+
+		if (poll(pfds, nsp, -1) < 1)
 			continue;
-		}
-		sig_unblock(SIGCHLD);
 
 		for (i = 0, fd = -1; i < nsp; i++) {
 			if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) {
@@ -912,13 +753,11 @@ void start_accept_loop(int port, int (*fn)(int, int))
 				break;
 			}
 		}
-		sig_block(SIGCHLD);
 
 		if (fd < 0)
 			continue;
 
-		++numchildren;
-		printstatus();
+		SIGACTION(SIGCHLD, sigchld_handler);
 
 		if ((pid = fork()) == 0) {
 			int ret;
@@ -926,8 +765,6 @@ void start_accept_loop(int port, int (*fn)(int, int))
 				close(pid_file_fd);
 			for (i = 0; sp[i] >= 0; i++)
 				close(sp[i]);
-			sig_uncatch(SIGCHLD);
-			sig_unblock(SIGCHLD);
 			/* Re-open log file in child before possibly giving
 			 * up privileges (see logfile_close() above). */
 			logfile_reopen();
@@ -938,59 +775,113 @@ void start_accept_loop(int port, int (*fn)(int, int))
 		} else if (pid < 0) {
 			rsyserr(FERROR, errno,
 				"could not create child server process");
-			--numchildren;
-			printstatus();
+			close(fd);
+			/* This might have happened because we're
+			 * overloaded.  Sleep briefly before trying to
+			 * accept again. */
+			sleep(2);
+		} else {
+			/* Parent doesn't need this fd anymore. */
+			close(fd);
 		}
-		/* Parent doesn't need this fd anymore. */
-		close(fd);
 	}
 }
 
 
-enum SOCK_OPT_TYPES {OPT_BOOL, OPT_INT, OPT_ON, OPT_TIMEVAL};
+enum socket_option_kind { SOCKOPT_INTEGER, SOCKOPT_FIXED, SOCKOPT_CONGESTION, SOCKOPT_UNAVAILABLE };
 
-struct
-{
-  char *name;
-  int level;
-  int option;
-  int value;
-  int opttype;
-} socket_options[] = {
-  {"SO_KEEPALIVE",      SOL_SOCKET,    SO_KEEPALIVE,    0,                 OPT_BOOL},
-  {"SO_REUSEADDR",      SOL_SOCKET,    SO_REUSEADDR,    0,                 OPT_BOOL},
+/* Linux TCP_CA_NAME_MAX includes the NUL terminator. */
+#define LINUX_CONGESTION_NAME_SIZE 16
+
+struct socket_option {
+	const char *name;
+	int level;
+	int option;
+	int value;
+	enum socket_option_kind kind;
+};
+
+#define INTEGER_OPTION(name, level) { #name, level, name, 0, SOCKOPT_INTEGER }
+#define UNAVAILABLE_OPTION(name) { #name, 0, 0, 0, SOCKOPT_UNAVAILABLE }
+
+static const struct socket_option socket_options[] = {
+	INTEGER_OPTION(SO_KEEPALIVE, SOL_SOCKET),
+	INTEGER_OPTION(SO_REUSEADDR, SOL_SOCKET),
 #ifdef SO_BROADCAST
-  {"SO_BROADCAST",      SOL_SOCKET,    SO_BROADCAST,    0,                 OPT_BOOL},
+	INTEGER_OPTION(SO_BROADCAST, SOL_SOCKET),
+#else
+	UNAVAILABLE_OPTION(SO_BROADCAST),
 #endif
 #ifdef TCP_NODELAY
-  {"TCP_NODELAY",       IPPROTO_TCP,   TCP_NODELAY,     0,                 OPT_BOOL},
+	INTEGER_OPTION(TCP_NODELAY, IPPROTO_TCP),
+#else
+	UNAVAILABLE_OPTION(TCP_NODELAY),
 #endif
-#ifdef IPTOS_LOWDELAY
-  {"IPTOS_LOWDELAY",    IPPROTO_IP,    IP_TOS,          IPTOS_LOWDELAY,    OPT_ON},
+#if defined IPTOS_LOWDELAY && defined IP_TOS
+	{ "IPTOS_LOWDELAY", IPPROTO_IP, IP_TOS, IPTOS_LOWDELAY, SOCKOPT_FIXED },
+#else
+	UNAVAILABLE_OPTION(IPTOS_LOWDELAY),
 #endif
-#ifdef IPTOS_THROUGHPUT
-  {"IPTOS_THROUGHPUT",  IPPROTO_IP,    IP_TOS,          IPTOS_THROUGHPUT,  OPT_ON},
+#if defined IPTOS_THROUGHPUT && defined IP_TOS
+	{ "IPTOS_THROUGHPUT", IPPROTO_IP, IP_TOS, IPTOS_THROUGHPUT, SOCKOPT_FIXED },
+#else
+	UNAVAILABLE_OPTION(IPTOS_THROUGHPUT),
 #endif
 #ifdef SO_SNDBUF
-  {"SO_SNDBUF",         SOL_SOCKET,    SO_SNDBUF,       0,                 OPT_INT},
+	INTEGER_OPTION(SO_SNDBUF, SOL_SOCKET),
+#else
+	UNAVAILABLE_OPTION(SO_SNDBUF),
 #endif
 #ifdef SO_RCVBUF
-  {"SO_RCVBUF",         SOL_SOCKET,    SO_RCVBUF,       0,                 OPT_INT},
+	INTEGER_OPTION(SO_RCVBUF, SOL_SOCKET),
+#else
+	UNAVAILABLE_OPTION(SO_RCVBUF),
 #endif
 #ifdef SO_SNDLOWAT
-  {"SO_SNDLOWAT",       SOL_SOCKET,    SO_SNDLOWAT,     0,                 OPT_INT},
+	INTEGER_OPTION(SO_SNDLOWAT, SOL_SOCKET),
+#else
+	UNAVAILABLE_OPTION(SO_SNDLOWAT),
 #endif
 #ifdef SO_RCVLOWAT
-  {"SO_RCVLOWAT",       SOL_SOCKET,    SO_RCVLOWAT,     0,                 OPT_INT},
+	INTEGER_OPTION(SO_RCVLOWAT, SOL_SOCKET),
+#else
+	UNAVAILABLE_OPTION(SO_RCVLOWAT),
 #endif
 #ifdef SO_SNDTIMEO
-  {"SO_SNDTIMEO",       SOL_SOCKET,    SO_SNDTIMEO,     0,                 OPT_TIMEVAL},
+	INTEGER_OPTION(SO_SNDTIMEO, SOL_SOCKET),
+#else
+	UNAVAILABLE_OPTION(SO_SNDTIMEO),
 #endif
 #ifdef SO_RCVTIMEO
-  {"SO_RCVTIMEO",       SOL_SOCKET,    SO_RCVTIMEO,     0,                 OPT_TIMEVAL},
+	INTEGER_OPTION(SO_RCVTIMEO, SOL_SOCKET),
+#else
+	UNAVAILABLE_OPTION(SO_RCVTIMEO),
 #endif
-  {NULL,0,0,0,0}
+#if defined __linux__ && defined TCP_CONGESTION
+	{ "TCP_CONGESTION", IPPROTO_TCP, TCP_CONGESTION, 0, SOCKOPT_CONGESTION },
+#else
+	UNAVAILABLE_OPTION(TCP_CONGESTION),
+#endif
+	{ NULL, 0, 0, 0, SOCKOPT_UNAVAILABLE }
 };
+
+#undef INTEGER_OPTION
+#undef UNAVAILABLE_OPTION
+
+static BOOL parse_socket_integer(const char *text, int *value)
+{
+	const char *digits = text + (*text == '+' || *text == '-');
+	long parsed;
+
+	if (!*digits || digits[strspn(digits, "0123456789")])
+		return False;
+	errno = 0;
+	parsed = strtol(text, NULL, 10);
+	if (errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX)
+		return False;
+	*value = (int)parsed;
+	return True;
+}
 
 
 /* Set user socket options. */
@@ -1002,63 +893,66 @@ void set_socket_options(int fd, char *options)
 		return;
 
 	options = strdup(options);
+	if (!options)
+		out_of_memory("set_socket_options");
 
-	for (tok = strtok(options, " \t,"); tok; tok = strtok(NULL," \t,")) {
-		int ret=0,i;
-		int value = 1;
-		char *p;
-		int got_value = 0;
-		struct timeval tv;
+	for (tok = strtok(options, " \t,"); tok; tok = strtok(NULL, " \t,")) {
+		const struct socket_option *option;
+		int number = 1;
+		char *value = strchr(tok, '=');
+		const char *argument = (const char *)&number;
+		socklen_t length = sizeof number;
 
-		if ((p = strchr(tok,'='))) {
-			*p = 0;
-			value = atoi(p+1);
-			got_value = 1;
-		}
-
-		for (i = 0; socket_options[i].name; i++) {
-			if (strcmp(socket_options[i].name,tok)==0)
+		if (value)
+			*value++ = '\0';
+		for (option = socket_options; option->name; option++) {
+			if (strcmp(option->name, tok) == 0)
 				break;
 		}
 
-		if (!socket_options[i].name) {
-			rprintf(FERROR,"Unknown socket option %s\n",tok);
+		if (!option->name) {
+			rprintf(FERROR, "Unknown socket option %s\n", tok);
 			continue;
 		}
 
-		switch (socket_options[i].opttype) {
-		case OPT_BOOL:
-		case OPT_INT:
-			ret = setsockopt(fd,socket_options[i].level,
-					 socket_options[i].option,
-					 (char *)&value, sizeof (int));
-			break;
-
-		case OPT_TIMEVAL:
-			tv.tv_sec = value;
-			tv.tv_usec = 0;
-			ret = setsockopt(fd,socket_options[i].level,
-					 socket_options[i].option,
-					 &tv, sizeof (tv));
-			break;
-
-		case OPT_ON:
-			if (got_value)
-				rprintf(FERROR,"syntax error -- %s does not take a value\n",tok);
-
-			{
-				int on = socket_options[i].value;
-				ret = setsockopt(fd,socket_options[i].level,
-						 socket_options[i].option,
-						 (char *)&on, sizeof (int));
+		switch (option->kind) {
+		case SOCKOPT_UNAVAILABLE:
+			rprintf(FERROR, "Unavailable socket option %s in this build\n", tok);
+			continue;
+		case SOCKOPT_INTEGER:
+			if (value && !parse_socket_integer(value, &number)) {
+				rprintf(FERROR, "Invalid integer value for socket option %s\n", tok);
+				continue;
 			}
 			break;
+		case SOCKOPT_FIXED:
+			if (value) {
+				rprintf(FERROR, "Socket option %s does not take a value\n", tok);
+				continue;
+			}
+			number = option->value;
+			break;
+		case SOCKOPT_CONGESTION: {
+			size_t size;
+
+			if (!value || !*value) {
+				rprintf(FERROR, "Socket option %s requires a non-empty value\n", tok);
+				continue;
+			}
+			size = strlen(value) + 1;
+			if (size > LINUX_CONGESTION_NAME_SIZE) {
+				rprintf(FERROR, "Value for socket option %s is too long\n", tok);
+				continue;
+			}
+			argument = value;
+			length = (socklen_t)size;
+			break;
+		}
 		}
 
-		if (ret != 0) {
+		if (setsockopt(fd, option->level, option->option, argument, length) < 0)
 			rsyserr(FERROR, errno,
 				"failed to set socket option %s", tok);
-		}
 	}
 
 	free(options);

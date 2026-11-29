@@ -40,6 +40,7 @@ extern int am_sender;
 extern int am_generator;
 extern int inc_recurse;
 extern int always_checksum;
+extern int remove_source_files;
 extern int module_id;
 extern int ignore_errors;
 extern int numeric_ids;
@@ -49,6 +50,7 @@ extern int use_qsort;
 extern int xfer_dirs;
 extern int filesfrom_fd;
 extern char *files_from;
+extern char *skip_dir_marker;
 extern int one_file_system;
 extern int copy_devices;
 extern int copy_dirlinks;
@@ -319,8 +321,10 @@ static int sender_source_root_fd_for(struct sender_source_root *root)
 
 	if (sender_source_root_fd_owner == root && sender_source_root_fd >= 0)
 		return sender_source_root_fd;
-	if (sender_source_root_fd >= 0)
+	if (sender_source_root_fd >= 0) {
+		reset_dir_fd_cache();
 		close(sender_source_root_fd);
+	}
 	sender_source_root_fd = -1;
 	sender_source_root_fd_owner = NULL;
 
@@ -352,13 +356,13 @@ int open_sender_source_path(const char *path, int flags, int *matched)
 	struct sender_source_root *root, *best = NULL;
 	char full[MAXPATHLEN], *rel;
 	size_t best_len = 0;
-	int rootfd, fd, saved_errno;
+	int rootfd;
 
 	*matched = 0;
 	if (!sender_source_roots)
 		return -1;
 	if (sender_source_full_path(path, full, sizeof full) < 0)
-		return -1;
+		goto no_root;
 	for (root = sender_source_roots; root; root = root->next) {
 		size_t len = strlen(root->path);
 		if (len > best_len && strncmp(full, root->path, len) == 0
@@ -368,7 +372,7 @@ int open_sender_source_path(const char *path, int flags, int *matched)
 		}
 	}
 	if (!best)
-		return -1;
+		goto no_root;
 
 	*matched = 1;
 	rootfd = sender_source_root_fd_for(best);
@@ -377,10 +381,17 @@ int open_sender_source_path(const char *path, int flags, int *matched)
 	rel = full + best_len;
 	while (*rel == '/')
 		rel++;
-	fd = secure_relative_open_at(rootfd, *rel ? rel : ".", flags, 0);
-	saved_errno = errno;
-	errno = saved_errno;
-	return fd;
+	if (remove_source_files)
+		return secure_relative_open_at(rootfd, *rel ? rel : ".", flags, 0);
+	return open_sender_root_entry(rootfd, *rel ? rel : ".", flags);
+
+  no_root:
+	if (sender_source_root_fd >= 0) {
+		int e = errno;
+		reset_dir_fd_cache();
+		errno = e;
+	}
+	return -1;
 #else
 	(void)path;
 	(void)flags;
@@ -392,8 +403,10 @@ int open_sender_source_path(const char *path, int flags, int *matched)
 
 void clear_sender_source_roots(void)
 {
-	if (sender_source_root_fd >= 0)
+	if (sender_source_root_fd >= 0) {
+		reset_dir_fd_cache();
 		close(sender_source_root_fd);
+	}
 	sender_source_root_fd = -1;
 	sender_source_root_fd_owner = NULL;
 	while (sender_source_roots) {
@@ -616,8 +629,6 @@ static void flist_expand(struct file_list *flist, int extra)
 			goto too_large;
 		flist->malloced += FLIST_LINEAR;
 	} else if (flist->malloced < FLIST_START_LARGE/16) {
-		if (flist->malloced > INT_MAX/4)
-			goto too_large;
 		flist->malloced *= 4;
 	} else {
 		if (flist->malloced > INT_MAX/2)
@@ -1623,6 +1634,38 @@ static struct file_struct *recv_file_entry(int f, struct file_list *flist, int x
 	return file;
 }
 
+#if defined HAVE_DIRFD && defined AT_FDCWD && defined AT_SYMLINK_NOFOLLOW
+static DIR *open_scan_directory(const char *path, BOOL sending);
+
+static BOOL skip_marked_dir(const char *path, const STRUCT_STAT *expected)
+{
+	DIR *dir = open_scan_directory(path, True);
+	STRUCT_STAT st;
+	int fd, result = -1, error;
+
+	if (dir) {
+		fd = dirfd(dir);
+		if (fd >= 0 && do_fstat(fd, &st) == 0) {
+			if (st.st_dev != expected->st_dev || st.st_ino != expected->st_ino)
+				errno = EINVAL;
+			else if (fstatat(fd, skip_dir_marker, &st, AT_SYMLINK_NOFOLLOW) == 0)
+				result = S_ISREG(st.st_mode);
+			else if (errno == ENOENT)
+				result = 0;
+		}
+		error = errno;
+		closedir(dir);
+		if (result >= 0)
+			return result != 0;
+	} else
+		error = errno;
+
+	io_error |= IOERR_GENERAL;
+	rsyserr(FERROR_XFER, error, "cannot check marker in %s", full_fname(path));
+	return True;
+}
+#endif
+
 /* Create a file_struct for a named file by reading its stat() information
  * and performing extensive checks against global options.
  *
@@ -1750,6 +1793,12 @@ struct file_struct *make_file(const char *fname, struct file_list *flist,
 	}
 
   skip_filters:
+
+#if defined HAVE_DIRFD && defined AT_FDCWD && defined AT_SYMLINK_NOFOLLOW
+	if (skip_dir_marker && am_sender && flist && S_ISDIR(st.st_mode)
+	 && !(flags & FLAG_MOUNT_DIR) && skip_marked_dir(thisname, &st))
+		return NULL;
+#endif
 
 	/* Only divert a directory in the main transfer. */
 	if (flist) {
@@ -2264,7 +2313,7 @@ static void interpret_stat_error(const char *fname, int is_dir)
 static DIR *secure_opendir(const char *fbuf)
 {
 	int dfd, fl, matched;
-	int dir_flags = O_RDONLY;
+	int dir_flags = O_RDONLY | O_CLOEXEC;
 	DIR *d;
 
 #ifdef O_DIRECTORY
@@ -2323,7 +2372,7 @@ static DIR *secure_opendir(const char *fbuf)
 
 	if (dfd < 0)
 		return NULL;
-	if ((fl = fcntl(dfd, F_GETFD)) >= 0)
+	if (!O_CLOEXEC && (fl = fcntl(dfd, F_GETFD)) >= 0)
 		fcntl(dfd, F_SETFD, fl | FD_CLOEXEC);
 	if (!(d = fdopendir(dfd))) {
 		int save = errno;
@@ -2333,6 +2382,18 @@ static DIR *secure_opendir(const char *fbuf)
 	return d;
 }
 #endif
+
+static DIR *open_scan_directory(const char *path, BOOL sending)
+{
+#if defined HAVE_FDOPENDIR && defined HAVE_DIRFD
+	if (sending && !symlink_optout_allowed() && (secure_relpath_active()
+		    || !(copy_links || copy_unsafe_links || copy_dirlinks || insecure_links)))
+		return secure_opendir(path);
+#else
+	(void)sending;
+#endif
+	return opendir(path);
+}
 
 /* This function is normally called by the sender, but the receiving side also
  * calls it from get_dirlist() with f set to -1 so that we just construct the
@@ -2352,7 +2413,6 @@ static void send_directory(int f, struct file_list *flist, char *fbuf, int len,
 
 	assert(flist != NULL);
 
-#if defined HAVE_FDOPENDIR && defined HAVE_DIRFD
 	/* Confine the enumeration beneath the transfer root.  secure_opendir()
 	 * follows in-tree directory symlinks (RESOLVE_BENEATH) and refuses one that
 	 * escapes, so it serves both modes:
@@ -2368,14 +2428,7 @@ static void send_directory(int f, struct file_list *flist, char *fbuf, int len,
 	 * yes", admin-only) -- or a non-daemon --insecure-links -- uses the legacy
 	 * opendir() too, restoring the pre-hardening enumeration (re-opening the
 	 * escape; documented). */
-	if (f >= 0 && !symlink_optout_allowed() && (secure_relpath_active()
-		    || !(copy_links || copy_unsafe_links || copy_dirlinks || insecure_links)))
-		d = secure_opendir(fbuf);
-	else
-		d = opendir(fbuf);
-#else
-	d = opendir(fbuf);
-#endif
+	d = open_scan_directory(fbuf, f >= 0);
 	if (!d) {
 		if (errno == ENOENT) {
 			if (am_sender) /* Can abuse this for vanished error w/ENOENT: */
@@ -2973,6 +3026,11 @@ struct file_list *send_file_list(int f, int argc, char *argv[])
 		if (name_type != DOTDIR_NAME && st.st_mode != 0
 		 && is_excluded(fbuf, S_ISDIR(st.st_mode) != 0, ALL_FILTERS))
 			continue;
+
+		if (skip_dir_marker && !S_ISDIR(st.st_mode)) {
+			rprintf(FERROR, "--skip-dir-with requires a source directory: %s\n", full_fname(fbuf));
+			exit_cleanup(RERR_SYNTAX);
+		}
 
 		if (S_ISDIR(st.st_mode) && !xfer_dirs) {
 			rprintf(FINFO, "skipping directory %s\n", fbuf);

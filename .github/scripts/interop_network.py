@@ -13,6 +13,7 @@ from interop_policy import QUARANTINE, TAILNET, ROLES
 CLIENT_ID = 'TG2FEugs2S11CNTRL-kx3fW8WXMt11CNTRL'
 TAILNET_API = 'https://api.tailscale.com/api/v2/tailnet/-'
 RETRYABLE_HTTP = (408, 500, 502, 503, 504)
+MAX_RECORD_BYTES = 65536
 
 
 class NetworkError(ValueError):
@@ -37,6 +38,17 @@ def decode(body):
     return result
 
 
+def github_rate_limit_hint(url, code, headers):
+    if code not in (403, 429) or not url.startswith('https://api.github.com/'):
+        return ''
+    headers = headers or {}
+    if headers.get('X-RateLimit-Remaining') == '0':
+        return ' (GitHub API rate limit exhausted)'
+    if code == 429 or headers.get('Retry-After', '').isdigit():
+        return ' (GitHub API throttled the request)'
+    return ''
+
+
 def fetch(url, token=None, data=None, headers=None, allowed_redirect=False, method=None, operation='Network request'):
     options = {'Accept': 'application/json', **(headers or {})}
     if token:
@@ -57,7 +69,8 @@ def fetch(url, token=None, data=None, headers=None, allowed_redirect=False, meth
                     or parts.username or parts.password or parts.port not in (None, 443)):
                 raise NetworkError('Unexpected artifact download host') from None
             return fetch(target, operation=operation)
-        raise NetworkError(operation + ': HTTP ' + str(error.code), error.code,
+        hint = github_rate_limit_hint(url, error.code, error.headers)
+        raise NetworkError(operation + ': HTTP ' + str(error.code) + hint, error.code,
                            retryable=error.code in RETRYABLE_HTTP) from None
     except (OSError, urllib.error.URLError):
         raise NetworkError(operation + ': connection failed', retryable=True) from None
@@ -123,31 +136,37 @@ def require_no_oidc():
         raise NetworkError('Worker has OIDC request variables')
 
 
-def download_records(run_id, expected, timeout=600, progress=None):
+def list_artifacts(url, etag):
+    body, headers = fetch(url, os.environ['GH_TOKEN'], headers={'If-None-Match': etag} if etag else {},
+                          operation='List GitHub artifacts')
+    listing = decode(body)
+    artifacts = listing['artifacts']
+    count = listing['total_count']
+    if type(count) is not int or count < 0 or count > 1000:
+        raise NetworkError('Artifact listing exceeds rendezvous limit')
+    for page in range(2, (count + 99) // 100 + 1):
+        body, _ = fetch(url + '&page=' + str(page), os.environ['GH_TOKEN'], operation='List GitHub artifacts')
+        artifacts += decode(body)['artifacts']
+    return list({item['id']: item for item in artifacts}.values()), headers.get('ETag')
+
+
+def download_records(run_id, expected, timeout=600, progress=None, *, initial_listing=None):
     if not isinstance(run_id, str) or not re.fullmatch(r'[1-9][0-9]*', run_id):
         raise NetworkError('Invalid artifact source run')
     url = ('https://api.github.com/repos/RsyncProject/rsync/actions/runs/'
            + run_id + '/artifacts?per_page=100')
     deadline = time.monotonic() + timeout
     cached, etag = None, None
+    downloaded = {}
     while time.monotonic() < deadline:
         if progress is not None and progress() is True:
             deadline = time.monotonic() + timeout
         try:
-            body, headers = fetch(url, os.environ['GH_TOKEN'],
-                                  headers={'If-None-Match': etag} if etag else {},
-                                  operation='List GitHub artifacts')
-            listing = decode(body)
-            records = listing['artifacts']
-            count = listing['total_count']
-            if type(count) is not int or count < 0 or count > 1000:
-                raise NetworkError('Artifact listing exceeds rendezvous limit')
-            for page in range(2, (count + 99) // 100 + 1):
-                body, _ = fetch(url + '&page=' + str(page), os.environ['GH_TOKEN'],
-                                operation='List GitHub artifacts')
-                records += decode(body)['artifacts']
-            records = list({item['id']: item for item in records}.values())
-            cached, etag = records, headers.get('ETag')
+            if initial_listing is None:
+                cached, etag = list_artifacts(url, etag)
+                records = cached
+            else:
+                records, initial_listing = initial_listing, None
         except NetworkError as error:
             if error.retryable:
                 time.sleep(5)
@@ -165,6 +184,10 @@ def download_records(run_id, expected, timeout=600, progress=None):
                 artifact_id = items[0]['id']
                 if type(artifact_id) is not int or artifact_id <= 0:
                     raise NetworkError('Invalid artifact identity')
+                saved = downloaded.get(name)
+                if saved is not None and saved[0] == artifact_id:
+                    result[expected[name]] = saved[1]
+                    continue
                 download = 'https://api.github.com/repos/RsyncProject/rsync/actions/artifacts/' + str(artifact_id) + '/zip'
                 try:
                     data, _ = fetch(download, os.environ['GH_TOKEN'], allowed_redirect=True, operation='Download GitHub artifact')
@@ -177,10 +200,11 @@ def download_records(run_id, expected, timeout=600, progress=None):
                     break
                 with zipfile.ZipFile(io.BytesIO(data)) as archive:
                     files = [item for item in archive.infolist() if not item.is_dir()]
-                    if len(files) != 1 or files[0].file_size > 65536:
+                    if len(files) != 1 or files[0].file_size > MAX_RECORD_BYTES:
                         raise NetworkError('Invalid rendezvous artifact')
                     raw = archive.read(files[0])
                 result[expected[name]] = decode(raw), raw
+                downloaded[name] = artifact_id, result[expected[name]]
             if result is not None:
                 return result
         time.sleep(5)

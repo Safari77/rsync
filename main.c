@@ -45,6 +45,8 @@ extern int am_daemon;
 extern int inc_recurse;
 extern int blocking_io;
 extern int always_checksum;
+extern int time_only;
+extern struct chmod_mode_struct *dest_chmod_modes;
 extern int remove_source_files;
 extern int output_needs_newline;
 extern int called_from_signal_handler;
@@ -91,6 +93,7 @@ extern BOOL want_progress_now;
 extern BOOL shutting_down;
 extern int backup_dir_len;
 extern int basis_dir_cnt;
+extern int per_dir_basis;
 extern int default_af_hint;
 extern int stdout_format_has_i;
 extern int trust_sender_filter;
@@ -98,7 +101,9 @@ extern int trust_sender_args;
 extern struct stats stats;
 extern char *stdout_format;
 extern char *logfile_format;
+extern char *placement_log;
 extern char *filesfrom_host;
+extern char *skip_dir_marker;
 extern char *partial_dir;
 extern char *rsync_path;
 extern char *shell_cmd;
@@ -117,6 +122,7 @@ gid_t our_gid;
 int am_receiver = 0;  /* Only set to 1 after the receiver/generator fork. */
 int am_generator = 0; /* Only set to 1 after the receiver/generator fork. */
 int local_server = 0;
+int per_dir_basis_root_fd = -1;
 int daemon_connection = 0; /* 0 = no daemon, 1 = daemon via remote shell, -1 = daemon via socket */
 mode_t orig_umask = 0;
 int batch_gen_fd = -1;
@@ -251,7 +257,7 @@ void read_del_stats(int f)
 static void become_copy_as_user()
 {
 	char *gname;
-	struct passwd *pw = NULL;
+	const struct passwd *pw = NULL;
 	uid_t uid;
 	gid_t gid;
 
@@ -659,6 +665,14 @@ static char *dot_dir_or_error()
 	exit_cleanup(RERR_SYNTAX);
 }
 
+static void require_per_dir_basis_directory(int statret, const STRUCT_STAT *st)
+{
+	if (statret < 0 || !S_ISDIR(st->st_mode)) {
+		rprintf(FERROR, "%s requires an existing destination directory\n", alt_dest_opt(0));
+		exit_cleanup(RERR_SYNTAX);
+	}
+}
+
 /* The receiving side operates in one of two modes:
  *
  * 1. it receives any number of files into a destination directory,
@@ -715,6 +729,9 @@ static char *get_local_name(struct file_list *flist, char *dest_path)
 	cp = strrchr(dest_path, '/');
 	trailing_slash = cp && !cp[1];
 
+	if (per_dir_basis)
+		require_per_dir_basis_directory(statret, &st);
+
 	if (mkpath_dest_arg && statret < 0 && (cp || file_total > 1)) {
 		int save_errno = errno;
 		int ret = make_path(dest_path, file_total > 1 && !trailing_slash ? 0 : MKP_DROP_NAME);
@@ -740,6 +757,14 @@ static char *get_local_name(struct file_list *flist, char *dest_path)
 				rsyserr(FERROR, errno, "change_dir#1 %s failed",
 					full_fname(dest_path));
 				exit_cleanup(RERR_FILESELECT);
+			}
+			if (per_dir_basis) {
+				/* The receiver and generator inherit the selected directory. */
+				per_dir_basis_root_fd = secure_relative_dirfd(NULL, ".");
+				if (per_dir_basis_root_fd < 0) {
+					rsyserr(FERROR, errno, "cannot open the per-directory basis root");
+					exit_cleanup(RERR_FILESELECT);
+				}
 			}
 			filesystem_dev = st.st_dev; /* ensures --force works right w/-x */
 			return NULL;
@@ -844,6 +869,9 @@ static void check_alt_basis_dirs(void)
 	char *slash = strrchr(curr_dir, '/');
 	int j;
 
+	if (per_dir_basis)
+		return;
+
 	for (j = 0; j < basis_dir_cnt; j++) {
 		char *bdir = basis_dir[j];
 		assert(bdir != NULL); /* option-supplied root; never NULL */
@@ -917,7 +945,7 @@ static void read_final_goodbye(int f_in, int f_out)
 
 static void do_server_sender(int f_in, int f_out, int argc, char *argv[])
 {
-	struct file_list *flist;
+	const struct file_list *flist;
 	char *dir;
 
 	if (DEBUG_GTE(SEND, 1))
@@ -982,6 +1010,7 @@ static int do_recv(int f_in, int f_out, char *local_name)
 	int pid;
 	int exit_code = 0;
 	int error_pipe[2];
+	int placement_fd = -1;
 
 	/* The receiving side mustn't obey this, or an existing symlink that
 	 * points to an identical file won't be replaced by the referent. */
@@ -1019,6 +1048,7 @@ static int do_recv(int f_in, int f_out, char *local_name)
 		if (backup_dir_len > 1)
 			backup_dir_buf[backup_dir_len-1] = '/';
 	}
+	init_backup_access(False);
 
 	if (tmpdir) {
 		STRUCT_STAT st;
@@ -1035,6 +1065,11 @@ static int do_recv(int f_in, int f_out, char *local_name)
 			rprintf(FERROR, "Failed to stat temp-dir %s: %s\n", tmpdir, strerror(errno));
 			exit_cleanup(RERR_FILEIO);
 		}
+	}
+
+	if (placement_log && !dry_run && (placement_fd = open_placement_log(placement_log)) < 0) {
+		rsyserr(FERROR, errno, "cannot create placement log %s", full_fname(placement_log));
+		exit_cleanup(RERR_FILEIO);
 	}
 
 	io_flush(FULL_FLUSH);
@@ -1063,7 +1098,11 @@ static int do_recv(int f_in, int f_out, char *local_name)
 			io_start_buffering_in(f_in);
 		io_start_multiplex_out(f_out);
 
-		recv_files(f_in, f_out, local_name);
+		recv_files(f_in, f_out, local_name, placement_fd);
+		if (per_dir_basis_root_fd >= 0) {
+			close(per_dir_basis_root_fd);
+			per_dir_basis_root_fd = -1;
+		}
 		io_flush(FULL_FLUSH);
 		handle_stats(f_in);
 
@@ -1103,6 +1142,8 @@ static int do_recv(int f_in, int f_out, char *local_name)
 		receive_sigusr2();
 	}
 
+	if (placement_fd >= 0)
+		close(placement_fd);
 	am_generator = 1;
 	implied_filter_list.head = implied_filter_list.tail = NULL;
 	flist_receiving_enabled = True;
@@ -1129,6 +1170,10 @@ static int do_recv(int f_in, int f_out, char *local_name)
 #endif
 
 	generate_files(f_out, local_name);
+	if (per_dir_basis_root_fd >= 0) {
+		close(per_dir_basis_root_fd);
+		per_dir_basis_root_fd = -1;
+	}
 
 	handle_stats(-1);
 	io_flush(FULL_FLUSH);
@@ -1307,7 +1352,7 @@ void start_server(int f_in, int f_out, int argc, char *argv[])
  * for rsyncd, remote-shell, and local connections. */
 int client_run(int f_in, int f_out, pid_t pid, int argc, char *argv[])
 {
-	struct file_list *flist = NULL;
+	struct file_list *flist;
 	int exit_code = 0, exit_code2 = 0;
 	char *local_name = NULL;
 
@@ -1514,14 +1559,41 @@ static int start_client(int argc, char *argv[])
 		rsync_port = 0;
 	}
 
+	if (placement_log && am_sender && !local_server) {
+		rprintf(FERROR, "--placement-log requires a local receiver\n");
+		exit_cleanup(RERR_SYNTAX);
+	}
+
+	if (skip_dir_marker && (!local_server || argc != 1)) {
+		rprintf(FERROR, "--skip-dir-with requires a local copy with one source directory\n");
+		exit_cleanup(RERR_SYNTAX);
+	}
+
 	/* A local transfer doesn't unbackslash anything, so leave the args alone. */
 	if (local_server) {
 		old_style_args = 2;
 		trust_sender_args = trust_sender_filter = 1;
 	}
+	if (time_only && am_sender && !local_server) {
+		rprintf(FERROR, "--time-only requires a local receiver or a remote source\n");
+		exit_cleanup(RERR_SYNTAX);
+	}
+	if (dest_chmod_modes && am_sender && !local_server) {
+		rprintf(FERROR, "--chmod-dest must be set on the receiver; use -M for a remote-shell receiver\n");
+		exit_cleanup(RERR_SYNTAX);
+	}
 
 	if (!rsync_port && remote_argc && !**remote_argv) /* Turn an empty arg into a dot dir. */
 		*remote_argv = ".";
+
+	if (per_dir_basis) {
+		STRUCT_STAT st;
+		if (!local_server) {
+			rprintf(FERROR, "%s requires a local transfer\n", alt_dest_opt(0));
+			exit_cleanup(RERR_SYNTAX);
+		}
+		require_per_dir_basis_directory(do_stat(*remote_argv, &st), &st);
+	}
 
 	if (am_sender) {
 		char *dummy_host;
@@ -1688,8 +1760,10 @@ static void siginfo_handler(UNUSED(int val))
 }
 #endif
 
-void remember_children(UNUSED(int val))
+static void remember_children(UNUSED(int val))
 {
+	int saved_errno = errno;
+
 #ifdef WNOHANG
 	int cnt, status;
 	pid_t pid;
@@ -1710,6 +1784,26 @@ void remember_children(UNUSED(int val))
 	}
 #endif
 #ifndef HAVE_SIGACTION
+	signal(SIGCHLD, remember_children);
+#endif
+	errno = saved_errno;
+}
+
+void install_child_exit_handler(void)
+{
+#ifdef HAVE_SIGACTION
+	struct sigaction action = {0};
+
+	action.sa_handler = remember_children;
+	action.sa_flags = SA_NOCLDSTOP;
+	sigemptyset(&action.sa_mask);
+#ifdef SA_RESTART
+	/* Child exit is not cancellation. Stdio may discard buffered output
+	 * when a flush fails, so restart the underlying syscall instead. */
+	action.sa_flags |= SA_RESTART;
+#endif
+	sigaction(SIGCHLD, &action, NULL);
+#else
 	signal(SIGCHLD, remember_children);
 #endif
 }
@@ -1816,12 +1910,13 @@ int main(int argc,char *argv[])
 	sigset_t sigmask;
 
 	sigemptyset(&sigmask);
+	sigaddset(&sigmask, SIGCHLD);
 # endif
 	sigact.sa_flags = SA_NOCLDSTOP;
 #endif
 	SIGACTMASK(SIGUSR1, sigusr1_handler);
 	SIGACTMASK(SIGUSR2, sigusr2_handler);
-	SIGACTMASK(SIGCHLD, remember_children);
+	install_child_exit_handler();
 #ifdef MAINTAINER_MODE
 	SIGACTMASK(SIGSEGV, rsync_panic_handler);
 	SIGACTMASK(SIGFPE, rsync_panic_handler);

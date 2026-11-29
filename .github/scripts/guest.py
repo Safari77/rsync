@@ -11,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'testsuite'))
+from harness.check_recipe import check_command
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -103,6 +106,7 @@ def main():
 
         flags = ['--with-rrsync']
         features = []
+        feature_options = []
         profiles = f'non-asan,self-peer,{args.platform}'
         if args.platform == 'freebsd':
             env.update(CPPFLAGS='-I/usr/local/include', LDFLAGS='-L/usr/local/lib')
@@ -117,6 +121,11 @@ def main():
         elif args.platform in ('netbsd', 'solaris'):
             flags += ['--disable-zstd', '--disable-md2man', '--disable-xxhash', '--disable-lz4', '--disable-idn']
             profiles += ',no-idn,no-xxhash,no-zstd-threads'
+            if args.platform == 'netbsd':
+                flags.append('--enable-xattr-support')
+                features = ['xattrs']
+            else:
+                flags.append('--enable-pam')
         elif args.platform == 'openbsd':
             env.update(AUTOCONF_VERSION='2.71', AUTOMAKE_VERSION='1.16',
                        CPPFLAGS='-I/usr/local/include -DXXH_INLINE_ALL=1', LDFLAGS='-L/usr/local/lib',
@@ -124,6 +133,7 @@ def main():
                        RSYNC_EXCLUDE='acl-symlink-race,sender-symlink-target-race,sender-remove-source-secure')
             flags += ['--disable-md2man', '--enable-iconv']
             features = ['zstd', 'lz4', 'xxh128', 'xxh3', 'xxh64', 'iconv', 'IDN']
+            feature_options = ['--unsupported', 'xattrs']
         else:
             flags += ['--enable-iconv', '--enable-acl-support', '--enable-xattr-support']
             features = ['zstd', 'lz4', 'xxh128', 'xxh3', 'xxh64', 'iconv', 'IDN', 'ACLs', 'xattrs']
@@ -138,7 +148,7 @@ def main():
                 raise ValueError('Unexpected Alpine binary or file-offset width')
         if features:
             status |= bool(command('Features', [sys.executable, '-S', 'testsuite/tools/check-features.py',
-                                               str(source / 'rsync'), *features], required=False,
+                                               str(source / 'rsync'), *features, *feature_options], required=False,
                                    destination=output / 'features.json'))
         if args.platform == 'alpine':
             for argv in (['addgroup', '-S', 'rsynctest'], ['addgroup', '-S', 'rsynctest-extra'],
@@ -161,18 +171,16 @@ def main():
         if account:
             passes += [('nonroot', 'pipe', None), ('nonroot', 'tcp', None)]
         for role, transport, protocol in passes:
-            selected = f'{role},{profiles}' + ('' if transport == 'tcp' else ',pipe')
+            selected = f'{role},{profiles}'
             options = []
-            if transport == 'tcp':
-                options += ['--use-tcp', '--daemon-tests-only']
             if protocol:
                 selected += f',protocol-{protocol}'
                 options += [f'--protocol={protocol}']
             parallel = 4 if args.platform == 'alpine' else 2 if args.platform == 'openbsd' and transport == 'tcp' else 8
             label = f'protocol {protocol}' if protocol else 'TCP' if transport == 'tcp' else 'pipe'
             status |= bool(command(f'Tests ({"non-root" if role == "nonroot" else role} {label})',
-                                   [sys.executable, '-S', 'testsuite/tools/check.py', str(source), str(source / 'rsync'),
-                                    selected, str(output / role / transport), *options, f'-j{parallel}'],
+                                   check_command(source, source / 'rsync', selected, output / role / transport,
+                                                 'pipe' if protocol else transport, *options, f'-j{parallel}'),
                                    required=False, account=account if role == 'nonroot' else None))
     except (KeyError, OSError, ValueError, subprocess.SubprocessError, SystemExit) as error:
         print(f'::error::Guest checks failed: {error}', file=sys.stderr)

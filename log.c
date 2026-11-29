@@ -24,6 +24,9 @@
 #include "inums.h"
 #include "rounding.h"	/* EXTRA_ROUNDING, so log_delete() aligns its file_struct */
 
+#if defined CONFIG_LOCALE && defined HAVE_LOCALE_H
+#include <locale.h>
+#endif
 #if defined HAVE_WCHAR_H && defined HAVE_MBRTOWC
 #include <wchar.h>
 #include <wctype.h>
@@ -57,6 +60,7 @@ extern char *auth_user;
 extern char *stdout_format;
 extern char *logfile_format;
 extern char *logfile_name;
+extern char *rrsync_logfile_name;
 #ifdef ICONV_CONST
 extern iconv_t ic_chck;
 #endif
@@ -74,6 +78,17 @@ extern struct name_num_item *xfer_sum_nni, *file_sum_nni;
 static int log_initialised;
 static int logfile_was_closed;
 static FILE *logfile_fp;
+static BOOL logfile_regular;
+
+enum output_filter {
+	FILTER_PRINTABLE,
+	FILTER_CONSOLE_LOCALE,
+	FILTER_FILE_ASCII,
+	FILTER_FILE_LOCALE,
+	FILTER_FILE_UTF8
+};
+
+static enum output_filter logfile_filter;
 struct stats stats;
 
 int got_xfer_error = 0;
@@ -128,33 +143,80 @@ static char const *rerr_name(int code)
 	return NULL;
 }
 
-static void filtered_fwrite(FILE *f, const char *in_buf, int in_len, int use_isprint, char end_char);
+static size_t filter_message_bounded(char *dst, size_t dst_size,
+				     const char *in_buf, size_t in_len,
+				     enum output_filter filter);
+static void filtered_fwrite(FILE *f, const char *in_buf, size_t in_len,
+			    enum output_filter filter, char end_char);
+static void append_log_record(const char *buf, size_t len);
+static void logit(int priority, const char *buf, size_t len);
+static enum output_filter select_logfile_filter(void);
 
-static void logit(int priority, const char *buf)
+static void exit_log_write_error(FILE *stream, int error)
+{
+	static int reporting;
+	const char *name = stream == stdout ? "stdout" : stream == stderr ? "stderr" : "log file";
+	char message[512];
+	int len;
+
+	/* The diagnostic can fail too. Never fall back to stdout. */
+	if (reporting)
+		exit_cleanup(RERR_MESSAGEIO);
+	reporting = 1;
+	len = snprintf(message, sizeof message, RSYNC_NAME ": [%s] write to %s failed: %s (%d)\n",
+		       who_am_i(), name, strerror(error), error);
+	if (len > 0 && (size_t)len < sizeof message) {
+		if (logfile_fp && stream != logfile_fp && !ferror(logfile_fp))
+			logit(LOG_ERR, message, (size_t)len);
+		else if (stream != stderr
+		      && ((!am_server && !am_daemon) || (rrsync_logfile_name && stream == logfile_fp)))
+			fputs(message, stderr);
+	}
+	exit_cleanup(RERR_MESSAGEIO);
+}
+
+static void flush_log_stream(FILE *stream)
+{
+	if (fflush(stream) == EOF)
+		exit_log_write_error(stream, errno);
+}
+
+static void logit(int priority, const char *buf, size_t len)
 {
 	if (logfile_was_closed)
 		logfile_reopen();
-	if (logfile_fp) {
-		/* Escape control chars in the message so an attacker-controlled
-		 * filename can't inject terminal escapes into the log an admin later
-		 * cat's (CWE-117); keep the trailing newline raw via end_char. */
-		int len = strlen(buf);
-		char trailing = len && buf[len-1] == '\n' ? buf[--len] : '\0';
-		fprintf(logfile_fp, "%s [%d] ", timestring(time(NULL)), (int)getpid());
-		filtered_fwrite(logfile_fp, buf, len, 0, trailing);
-		fflush(logfile_fp);
-	} else {
-		syslog(priority, "%s", buf);
+
+	/* Log records have one terminating newline; escape any within the message. */
+	if (len && buf[len - 1] == '\n')
+		len--;
+
+	if (!logfile_fp) {
+		/* Syslog still needs a bounded, filtered, NUL-terminated string. */
+		char msg[2048];
+		filter_message_bounded(msg, sizeof msg, buf, len, logfile_filter);
+		syslog(priority, "%s", msg);
+		return;
 	}
+
+	if (logfile_regular) {
+		append_log_record(buf, len);
+		return;
+	}
+	if (fprintf(logfile_fp, "%s [%d] ", timestring(time(NULL)), (int)getpid()) < 0)
+		exit_log_write_error(logfile_fp, errno);
+	filtered_fwrite(logfile_fp, buf, len, logfile_filter, '\n');
+	flush_log_stream(logfile_fp);
 }
 
-static void syslog_init()
+static void syslog_init(void)
 {
 	int options = LOG_PID;
 
 #ifdef LOG_NDELAY
 	options |= LOG_NDELAY;
 #endif
+
+	logfile_filter = select_logfile_filter();
 
 #ifdef LOG_DAEMON
 	openlog(lp_syslog_tag(module_id), options, lp_syslog_facility(module_id));
@@ -163,28 +225,65 @@ static void syslog_init()
 #endif
 
 #ifndef LOG_NDELAY
-	logit(LOG_INFO, "rsyncd started\n");
+	static const char started[] = "rsyncd started\n";
+	logit(LOG_INFO, started, sizeof started - 1);
 #endif
+}
+
+static enum output_filter select_logfile_filter(void)
+{
+#if defined CONFIG_LOCALE && defined HAVE_LOCALE_H && defined HAVE_SETLOCALE
+	const char *ctype = setlocale(LC_CTYPE, NULL);
+	const char *charset;
+
+	if (!ctype || strcmp(ctype, "C") == 0 || strcmp(ctype, "POSIX") == 0)
+		return FILTER_FILE_ASCII;
+
+	charset = get_locale_charset();
+	if (!charset || !*charset)
+		return FILTER_FILE_ASCII;
+	/* Match the codeset label without locale-dependent case conversion. */
+	if ((charset[0] == 'U' || charset[0] == 'u')
+	 && (charset[1] == 'T' || charset[1] == 't')
+	 && (charset[2] == 'F' || charset[2] == 'f')
+	 && (strcmp(charset + 3, "-8") == 0 || strcmp(charset + 3, "8") == 0))
+		return FILTER_FILE_UTF8;
+#if defined HAVE_WCHAR_H && defined HAVE_MBRTOWC
+	return FILTER_FILE_LOCALE;
+#endif
+#endif
+	return FILTER_FILE_ASCII;
 }
 
 static void logfile_open(void)
 {
+	STRUCT_STAT st;
 	mode_t old_umask = umask(022 | orig_umask);
 	/* --log-file/`log file =` are operator-supplied paths that may transit
 	 * attacker-writable dirs; a planted symlink could redirect root's log
 	 * into e.g. /root/.ssh/authorized_keys.  Refuse symlinks not owned by
 	 * uid 0 or our euid. */
-	int fd = open_no_attacker_symlinks(logfile_name,
-						O_WRONLY | O_APPEND | O_CREAT, 0644);
-	logfile_fp = fd >= 0 ? fdopen(fd, "a") : NULL;
+	int fd = rrsync_logfile_name ? open_rrsync_logfile(logfile_name)
+		: open_no_attacker_symlinks(logfile_name, O_WRONLY | O_APPEND | O_CREAT, 0644);
+	int open_errno;
+
+	logfile_regular = 0;
+	logfile_fp = fd >= 0 && do_fstat(fd, &st) == 0 ? fdopen(fd, "a") : NULL;
+	open_errno = errno;
 	if (!logfile_fp && fd >= 0)
 		close(fd);
 	umask(old_umask);
-	if (!logfile_fp) {
-		int fopen_errno = errno;
+	if (logfile_fp) {
+		logfile_regular = S_ISREG(st.st_mode);
+		logfile_filter = select_logfile_filter();
+	} else if (rrsync_logfile_name) {
+		logfile_name = logfile_format = NULL;
+		rsyserr(FERROR, open_errno, "failed to open required log file");
+		exit_cleanup(RERR_MESSAGEIO);
+	} else {
 		/* Rsync falls back to using syslog on failure. */
 		syslog_init();
-		rsyserr(FERROR, fopen_errno,
+		rsyserr(FERROR, open_errno,
 			"failed to open log-file %s", logfile_name);
 		rprintf(FINFO, "Ignoring \"log file\" setting.\n");
 		logfile_name = "";
@@ -203,18 +302,22 @@ void log_init(int restart)
 					fclose(logfile_fp);
 					logfile_fp = NULL;
 				}
-			} else
+			} else if (!logfile_was_closed)
 				closelog();
 			logfile_name = NULL;
 		} else if (*logfile_name)
 			return; /* unchanged, non-empty "log file" names */
 		else if (lp_syslog_facility(-1) != lp_syslog_facility(module_id)
-		      || strcmp(lp_syslog_tag(-1), lp_syslog_tag(module_id)) != 0)
-			closelog();
-		else
+		      || strcmp(lp_syslog_tag(-1), lp_syslog_tag(module_id)) != 0) {
+			if (!logfile_was_closed)
+				closelog();
+		} else
 			return; /* unchanged syslog settings */
 	} else
 		log_initialised = 1;
+
+	logfile_was_closed = 0;
+	logfile_regular = 0;
 
 	/* This looks pointless, but it is needed in order for the
 	 * C library on some systems to fetch the timezone info
@@ -250,142 +353,316 @@ void logfile_reopen(void)
 }
 
 /* Check for control characters, log injection delimiters, and BiDi overrides. */
-static int is_dangerous_wchar(wchar_t wc)
+static int is_dangerous_wchar(unsigned long wc)
 {
-    if (wc == L'\t')
-        return 0;
+	if (wc == '\t')
+		return 0;
 
-    /* C0 control characters and DEL */
-    if (wc < 0x20 || wc == 0x7F)
-        return 1;
+	/* C0 control characters and DEL */
+	if (wc < 0x20 || wc == 0x7F)
+		return 1;
 
-    /* C1 control characters (includes U+0085 NEL / Next Line) */
-    if (wc >= 0x80 && wc <= 0x9F)
-        return 1;
+	/* C1 control characters (includes U+0085 NEL / Next Line) */
+	if (wc >= 0x80 && wc <= 0x9F)
+		return 1;
 
-    /* Unicode line and paragraph separators (prevents log injection via CWE-117) */
-    if (wc == 0x2028 || wc == 0x2029)
-        return 1;
+	/* Unicode line and paragraph separators (prevents log injection via CWE-117) */
+	if (wc == 0x2028 || wc == 0x2029)
+		return 1;
 
-    /* BiDi directional formatting and overrides (prevents filename spoofing) */
-    if (wc == 0x200E || wc == 0x200F) /* LRM, RLM */
-        return 1;
-    if (wc >= 0x202A && wc <= 0x202E) /* LRE, RLE, PDF, LRO, RLO */
-        return 1;
-    if (wc >= 0x2066 && wc <= 0x2069) /* LRI, RLI, FSI, PDI */
-        return 1;
+	/* BiDi directional formatting and overrides (prevents filename spoofing) */
+	if (wc == 0x061C) /* ALM */
+		return 1;
+	if (wc == 0x200E || wc == 0x200F) /* LRM, RLM */
+		return 1;
+	if (wc >= 0x202A && wc <= 0x202E) /* LRE, RLE, PDF, LRO, RLO */
+		return 1;
+	if (wc >= 0x2066 && wc <= 0x2069) /* LRI, RLI, FSI, PDI */
+		return 1;
 
-    return 0;
+	return 0;
 }
 
-#define CARRYOVER_MAX 8
-
-static void filtered_fwrite(FILE *f, const char *in_buf, int in_len, int use_isprint, char end_char)
+/* Decode a non-ASCII UTF-8 character without libc-specific extensions. */
+static size_t utf8_char_len(const uchar *s, size_t len, int *is_control)
 {
-    char outbuf[1024];
-    size_t out_len = 0;
-    const char *end = in_buf + in_len;
+	size_t width, i;
+	unsigned long cp;
 
+	if (len < 2 || s[0] < 0xc2 || s[0] > 0xf4)
+		return 0;
+	width = s[0] < 0xe0 ? 2 : s[0] < 0xf0 ? 3 : 4;
+	if (len < width)
+		return 0;
+	for (i = 1; i < width; i++) {
+		if ((s[i] & 0xc0) != 0x80)
+			return 0;
+	}
+	/* RFC 3629 excludes overlong forms, surrogates and values above U+10FFFF. */
+	if ((s[0] == 0xe0 && s[1] < 0xa0) || (s[0] == 0xed && s[1] >= 0xa0)
+	 || (s[0] == 0xf0 && s[1] < 0x90) || (s[0] == 0xf4 && s[1] >= 0x90))
+		return 0;
+	if (width == 2)
+		cp = ((unsigned long)(s[0] & 0x1f) << 6)
+		   | (unsigned long)(s[1] & 0x3f);
+	else if (width == 3)
+		cp = ((unsigned long)(s[0] & 0x0f) << 12)
+		   | ((unsigned long)(s[1] & 0x3f) << 6)
+		   | (unsigned long)(s[2] & 0x3f);
+	else
+		cp = ((unsigned long)(s[0] & 0x07) << 18)
+		   | ((unsigned long)(s[1] & 0x3f) << 12)
+		   | ((unsigned long)(s[2] & 0x3f) << 6)
+		   | (unsigned long)(s[3] & 0x3f);
+	*is_control = is_dangerous_wchar(cp);
+	return width;
+}
+
+/* Decode one character using the active locale. Invalid or incomplete input
+ * returns 0 so its bytes are filtered individually. */
+static size_t locale_char_len(const char *buf, size_t len, filter_mbstate *state,
+			      int *is_control)
+{
 #if defined HAVE_WCHAR_H && defined HAVE_MBRTOWC
-    static mbstate_t stream_state;
-    static char carryover[CARRYOVER_MAX];
-    static size_t carry_len = 0;
+	wchar_t wc;
+	size_t char_len = mbrtowc(&wc, buf, len, state);
 
-    /* Combine residual bytes from previous invocation with incoming buffer */
-    while (carry_len > 0 && in_buf < end) {
-        wchar_t wc;
-        size_t res;
-
-        if (carry_len >= sizeof carryover) {
-            /* Overflow safety: emit oldest residual byte as escape and shift */
-            uchar b = (uchar)carryover[0];
-            out_len += snprintf(outbuf + out_len, sizeof outbuf - out_len, "\\#%03o", b);
-            memmove(carryover, carryover + 1, --carry_len);
-        }
-
-        carryover[carry_len++] = *in_buf++;
-        res = mbrtowc(&wc, carryover, carry_len, &stream_state);
-
-        if (res == (size_t)-2) {
-            /* Still incomplete; continue accumulating bytes from in_buf */
-            continue;
-        } else if (res == (size_t)-1) {
-            /* Invalid sequence: escape first byte, reset state, retry residue */
-            uchar b = (uchar)carryover[0];
-            memset(&stream_state, 0, sizeof stream_state);
-            out_len += snprintf(outbuf + out_len, sizeof outbuf - out_len, "\\#%03o", b);
-            memmove(carryover, carryover + 1, --carry_len);
-        } else {
-            /* Successfully resolved split multibyte character */
-            size_t i;
-            for (i = 0; i < carry_len; i++)
-                outbuf[out_len++] = carryover[i];
-            carry_len = 0;
-            break;
-        }
-    }
-#endif
-
-    while (in_buf < end) {
-        int escape = 0;
-        size_t char_len = 1;
-
-#if defined HAVE_WCHAR_H && defined HAVE_MBRTOWC
-        wchar_t wc;
-        size_t res = mbrtowc(&wc, in_buf, (size_t)(end - in_buf), &stream_state);
-
-        if (res == (size_t)-2) {
-            /* Trailing bytes are incomplete: stash in carryover for the next chunk */
-            size_t remaining = (size_t)(end - in_buf);
-            if (remaining > sizeof carryover)
-                remaining = sizeof carryover;
-            memcpy(carryover, in_buf, remaining);
-            carry_len = remaining;
-            break;
-        } else if (res == (size_t)-1) {
-            /* Invalid sequence: reset state and escape this single byte */
-            memset(&stream_state, 0, sizeof stream_state);
-            escape = 1;
-            char_len = 1;
-        } else {
-            char_len = res ? res : 1;
-            escape = is_dangerous_wchar(wc) || (use_isprint && !iswprint((wint_t)wc));
-        }
+	if (char_len == (size_t)-1 || char_len == (size_t)-2) {
+		memset(state, 0, sizeof *state);
+		return 0;
+	}
+	if (char_len == 0)
+		char_len = 1;
+	*is_control = wc != L'\t'
+		&& (is_dangerous_wchar((unsigned long)wc) || iswcntrl((wint_t)wc));
+	return char_len;
 #else
-        uchar byte = *(const uchar *)in_buf;
-        escape = (byte < ' ' && byte != '\t') || byte == 0x7f || (use_isprint && !isprint(byte));
+	(void)buf;
+	(void)len;
+	(void)state;
+	(void)is_control;
+	return 0;
+#endif
+}
+
+static size_t filtered_high_char_len(const char *buf, size_t len,
+				     enum output_filter filter,
+				     filter_mbstate *state, int *escape)
+{
+	uchar byte = *(const uchar *)buf;
+	int is_control = 0;
+	size_t char_len = 0;
+
+	if (filter == FILTER_FILE_UTF8)
+		char_len = utf8_char_len((const uchar *)buf, len, &is_control);
+	else if (filter == FILTER_CONSOLE_LOCALE || filter == FILTER_FILE_LOCALE)
+		char_len = locale_char_len(buf, len, state, &is_control);
+	if (char_len) {
+		*escape = is_control;
+		return char_len;
+	}
+
+	/* Console fallback preserves its byte policy. File logs escape every
+	 * high byte that could not be decoded in the selected encoding. */
+	if (filter == FILTER_CONSOLE_LOCALE)
+		*escape = byte <= 0x9f;
+	else if (filter == FILTER_PRINTABLE)
+		*escape = byte <= 0x9f || !isPrint(buf);
+	else
+		*escape = 1;
+	return 1;
+}
+
+static size_t filtered_char_len(const char *buf, size_t len, enum output_filter filter,
+				filter_mbstate *state, int *escape)
+{
+	uchar byte = *(const uchar *)buf;
+
+	if (byte >= 0x80)
+		return filtered_high_char_len(buf, len, filter, state, escape);
+	*escape = (len > 4 && *buf == '\\' && buf[1] == '#'
+		   && isDigit(buf + 2) && isDigit(buf + 3) && isDigit(buf + 4))
+	       || (byte != '\t' && (byte < ' ' || byte == 0x7f
+		   || (filter == FILTER_PRINTABLE && !isPrint(buf))));
+	return 1;
+}
+
+#define LOG_ESCAPE_LEN 5
+
+#ifdef ICONV_CONST
+/* Return length (1-4) of a trailing partial \#ddd prefix at the end of buf. */
+static size_t partial_escape_tail(const char *buf, size_t len)
+{
+	size_t max_check = MIN(len, (size_t)4);
+	size_t k;
+
+	for (k = max_check; k > 0; k--) {
+		const char *p = buf + len - k;
+		if (p[0] != '\\')
+			continue;
+		if (k == 1)
+			return 1;
+		if (p[1] != '#')
+			continue;
+		if (k == 2)
+			return 2;
+		if (!isDigit(p + 2))
+			continue;
+		if (k == 3)
+			return 3;
+		if (isDigit(p + 3))
+			return 4;
+	}
+	return 0;
+}
 #endif
 
-        if (sizeof outbuf - out_len < (escape ? char_len * 5 : char_len)) {
-            if (out_len && fwrite(outbuf, 1, out_len, f) != out_len)
-                exit_cleanup(RERR_MESSAGEIO);
-            out_len = 0;
-        }
+struct filter_output {
+	char *data;
+	size_t capacity, used;
+	FILE *stream;
+};
 
-        if (escape) {
-            size_t i;
-            for (i = 0; i < char_len; i++) {
-                uchar b = (uchar)in_buf[i];
-                out_len += snprintf(outbuf + out_len, sizeof outbuf - out_len, "\\#%03o", b);
-            }
-        } else {
-            memcpy(outbuf + out_len, in_buf, char_len);
-            out_len += char_len;
-        }
-        in_buf += char_len;
-    }
+static void flush_filter_output(struct filter_output *out)
+{
+	if (!out->stream)
+		exit_cleanup(RERR_MESSAGEIO);
+	if (out->used && fwrite(out->data, 1, out->used, out->stream) != out->used)
+		exit_log_write_error(out->stream, errno);
+	out->used = 0;
+}
 
-    if (end_char) {
-        if (out_len >= sizeof outbuf) {
-            if (fwrite(outbuf, 1, out_len, f) != out_len)
-                exit_cleanup(RERR_MESSAGEIO);
-            out_len = 0;
-        }
-        outbuf[out_len++] = end_char;
-    }
+static void reserve_filter_output(struct filter_output *out, size_t size)
+{
+	if (out->used > out->capacity || size > out->capacity)
+		exit_cleanup(RERR_MESSAGEIO);
+	if (out->capacity - out->used < size)
+		flush_filter_output(out);
+}
 
-    if (out_len && fwrite(outbuf, 1, out_len, f) != out_len)
-        exit_cleanup(RERR_MESSAGEIO);
+static size_t filter_message_bounded(char *dst, size_t dst_size,
+				     const char *in_buf, size_t in_len,
+				     enum output_filter filter)
+{
+	filter_mbstate state;
+	const char *end = in_buf + in_len;
+	size_t limit, used = 0;
+
+	if (!dst_size)
+		return 0;
+	limit = dst_size - 1;
+	memset(&state, 0, sizeof state);
+
+	while (in_buf < end) {
+		int escape;
+		size_t i, char_len = filtered_char_len(
+			in_buf, (size_t)(end - in_buf), filter, &state, &escape);
+		size_t expansion = escape ? LOG_ESCAPE_LEN : 1;
+
+		if (char_len > (limit - used) / expansion)
+			break;
+		if (escape) {
+			for (i = 0; i < char_len; i++) {
+				uchar byte = (uchar)in_buf[i];
+				dst[used++] = '\\';
+				dst[used++] = '#';
+				dst[used++] = (char)('0' + ((byte >> 6) & 7));
+				dst[used++] = (char)('0' + ((byte >> 3) & 7));
+				dst[used++] = (char)('0' + (byte & 7));
+			}
+		} else {
+			memcpy(dst + used, in_buf, char_len);
+			used += char_len;
+		}
+		in_buf += char_len;
+	}
+	dst[used] = '\0';
+	return used;
+}
+
+static void filter_message(struct filter_output *out, const char *in_buf, size_t in_len,
+			   enum output_filter filter)
+{
+	filter_mbstate state;
+	const char *end = in_buf + in_len;
+	memset(&state, 0, sizeof state);
+
+	while (in_buf < end) {
+		int escape;
+		size_t i, char_len = filtered_char_len(
+			in_buf, (size_t)(end - in_buf), filter, &state, &escape);
+		size_t expansion = escape ? LOG_ESCAPE_LEN : 1;
+
+		if (char_len > out->capacity / expansion)
+			exit_cleanup(RERR_MESSAGEIO);
+		reserve_filter_output(out, char_len * expansion);
+		if (escape) {
+			for (i = 0; i < char_len; i++) {
+				uchar byte = (uchar)in_buf[i];
+				out->data[out->used++] = '\\';
+				out->data[out->used++] = '#';
+				out->data[out->used++] = (char)('0' + ((byte >> 6) & 7));
+				out->data[out->used++] = (char)('0' + ((byte >> 3) & 7));
+				out->data[out->used++] = (char)('0' + (byte & 7));
+			}
+		} else {
+			memcpy(out->data + out->used, in_buf, char_len);
+			out->used += char_len;
+		}
+		in_buf += char_len;
+	}
+}
+
+static void filtered_fwrite(FILE *f, const char *in_buf, size_t in_len,
+			    enum output_filter filter, char end_char)
+{
+	char buf[1024];
+	struct filter_output out = { buf, sizeof buf, 0, f };
+
+	filter_message(&out, in_buf, in_len, filter);
+	if (end_char) {
+		reserve_filter_output(&out, 1);
+		out.data[out.used++] = end_char;
+	}
+	flush_filter_output(&out);
+}
+
+static void append_log_record(const char *buf, size_t len)
+{
+	char local[4096];
+	struct filter_output out = { local, sizeof local, 0, NULL };
+	int prefix = snprintf(local, sizeof local, "%s [%d] ",
+			      timestring(time(NULL)), (int)getpid());
+	size_t capacity;
+	ssize_t written;
+	int write_error;
+
+	if (prefix < 0 || (size_t)prefix >= sizeof local
+	 || len > (SIZE_MAX / 2 - (size_t)prefix - 1) / LOG_ESCAPE_LEN)
+		exit_cleanup(RERR_MESSAGEIO);
+	out.used = (size_t)prefix;
+	capacity = out.used + len * LOG_ESCAPE_LEN + 1;
+	if (capacity > out.capacity) {
+		out.data = new_array(char, capacity);
+		if (!out.data)
+			out_of_memory("append_log_record");
+		out.capacity = capacity;
+		memcpy(out.data, local, out.used);
+	}
+	filter_message(&out, buf, len, logfile_filter);
+	reserve_filter_output(&out, 1);
+	out.data[out.used++] = '\n';
+
+	/* O_APPEND applies to one write at a time. Retrying a short write
+	 * could put the rest of the record after another writer's entry. */
+	do {
+		written = write(fileno(logfile_fp), out.data, out.used);
+	} while (written < 0 && errno == EINTR);
+	write_error = written < 0 ? errno : EIO;
+	if (out.data != local)
+		free(out.data);
+	if (written < 0 || (size_t)written != out.used)
+		exit_log_write_error(logfile_fp, write_error);
 }
 
 /* this is the underlying (unformatted) rsync debugging function. Call
@@ -436,7 +713,6 @@ void rwrite(enum logcode code, const char *buf, int len, int is_utf8)
 		code = FINFO;
 	else if (am_daemon || logfile_name) {
 		static int in_block;
-		char msg[2048];
 		int priority = code == FINFO || code == FLOG ? LOG_INFO :  LOG_WARNING;
 
 		if (in_block)
@@ -444,13 +720,7 @@ void rwrite(enum logcode code, const char *buf, int len, int is_utf8)
 		in_block = 1;
 		if (!log_initialised)
 			log_init(0);
-		/* buf holds exactly len bytes and is not necessarily NUL-terminated
-		 * (e.g. a forwarded MSG_* payload from read_a_msg), so copy by length
-		 * rather than strlcpy(), which would strlen() past the end of buf. */
-		int mlen = MIN((int)sizeof msg - 1, len);
-		memcpy(msg, buf, mlen);
-		msg[mlen] = '\0';
-		logit(priority, msg);
+		logit(priority, buf, len);
 		in_block = 0;
 
 		if (code == FLOG || (am_daemon && !am_server))
@@ -498,7 +768,8 @@ void rwrite(enum logcode code, const char *buf, int len, int is_utf8)
 	}
 
 	if (output_needs_newline) {
-		fputc('\n', f);
+		if (fputc('\n', f) == EOF)
+			exit_log_write_error(f, errno);
 		output_needs_newline = 0;
 	}
 
@@ -508,42 +779,71 @@ void rwrite(enum logcode code, const char *buf, int len, int is_utf8)
 	if (ic != (iconv_t)-1) {
 		xbuf outbuf, inbuf;
 		char convbuf[1024];
-		int ierrno;
+		int ierrno, icb_flags = ICB_INIT;
 
 		INIT_CONST_XBUF(outbuf, convbuf);
 		INIT_XBUF(inbuf, (char*)buf, len, (size_t)-1);
 
 		while (inbuf.len) {
-			iconvbufs(ic, &inbuf, &outbuf, inbuf.pos ? 0 : ICB_INIT);
+			size_t prev_in_len = inbuf.len;
+			size_t prev_out_len = outbuf.len;
+			size_t out_added;
+
+			errno = 0;
+			iconvbufs(ic, &inbuf, &outbuf, icb_flags);
+			icb_flags = 0;
 			ierrno = errno;
+			out_added = outbuf.len - prev_out_len;
 			if (outbuf.len) {
-				char trailing = inbuf.len ? '\0' : trailing_NL;
-				filtered_fwrite(f, convbuf, outbuf.len, 0, trailing);
-				if (trailing) {
-					trailing_NL = '\0';
-					fflush(f);
+				size_t carry = (inbuf.len && ierrno == E2BIG)
+					     ? partial_escape_tail(outbuf.buf, outbuf.len) : 0;
+				size_t write_len = outbuf.len - carry;
+				if (write_len) {
+					char trailing = inbuf.len ? '\0' : trailing_NL;
+					filtered_fwrite(f, outbuf.buf, write_len,
+							FILTER_CONSOLE_LOCALE, trailing);
+					if (trailing) {
+						trailing_NL = '\0';
+						flush_log_stream(f);
+					}
 				}
-				outbuf.len = 0;
+				if (carry)
+					memmove(outbuf.buf, outbuf.buf + write_len, carry);
+				outbuf.len = carry;
 			}
 			/* Log one byte of illegal/incomplete sequence and continue with
 			 * the next character. Check that the buffer is non-empty for the
 			 * sake of robustness. */
 			if ((ierrno == EILSEQ || ierrno == EINVAL) && inbuf.len) {
-				fprintf(f, "\\#%03o", CVAL(inbuf.buf, inbuf.pos++));
+				if (fprintf(f, "\\#%03o", CVAL(inbuf.buf, inbuf.pos++)) < 0)
+					exit_log_write_error(f, errno);
+				inbuf.len--;
+			} else if (inbuf.len == prev_in_len && !out_added) {
+				/* Force forward progress on unexpected iconv errors. */
+				if (outbuf.len) {
+					filtered_fwrite(f, outbuf.buf, outbuf.len,
+							FILTER_CONSOLE_LOCALE, '\0');
+					outbuf.len = 0;
+				}
+				if (fprintf(f, "\\#%03o", CVAL(inbuf.buf, inbuf.pos++)) < 0)
+					exit_log_write_error(f, errno);
 				inbuf.len--;
 			}
 		}
 
 		if (trailing_NL) {
-			fputc(trailing_NL, f);
-			fflush(f);
+			if (fputc(trailing_NL, f) == EOF)
+				exit_log_write_error(f, errno);
+			flush_log_stream(f);
 		}
 	} else
 #endif
 	{
-		filtered_fwrite(f, buf, len, !allow_8bit_chars, trailing_NL);
+		filtered_fwrite(f, buf, len,
+				allow_8bit_chars ? FILTER_CONSOLE_LOCALE : FILTER_PRINTABLE,
+				trailing_NL);
 		if (trailing_NL)
-			fflush(f);
+			flush_log_stream(f);
 	}
 }
 
@@ -555,8 +855,9 @@ void rput_progress(void)
 	/* Prevent unmultiplexed raw carriage returns from corrupting socket streams in server mode */
 	if (quiet || am_server)
 		return;
-	if (fputc('\r', f) == EOF || fflush(f) == EOF)
-		exit_cleanup(RERR_MESSAGEIO);
+	if (fputc('\r', f) == EOF)
+		exit_log_write_error(f, errno);
+	flush_log_stream(f);
 }
 
 /* This is the rsync debugging function. Call it with FINFO, FERROR_*,
@@ -565,17 +866,22 @@ void rprintf(enum logcode code, const char *format, ...)
 {
 	va_list ap;
 	char buf[BIGPATHBUFLEN];
+	int ret;
 	size_t len;
 
 	va_start(ap, format);
-	len = vsnprintf(buf, sizeof buf, format, ap);
+	ret = vsnprintf(buf, sizeof buf, format, ap);
 	va_end(ap);
 
+	if (ret < 0)
+		exit_cleanup(RERR_MESSAGEIO);
+	len = (size_t)ret;
+
 	/* Deal with buffer overruns.  Instead of panicking, just
-	 * truncate the resulting string.  (Note that configure ensures
-	 * that we have a vsnprintf() that doesn't ever return -1.) */
+	 * truncate the resulting string. */
 	if (len > sizeof buf - 1) {
 		static const char ellipsis[] = "[...]";
+		size_t flen = strlen(format);
 
 		/* Reset length, and zero-terminate the end of our buffer */
 		len = sizeof buf - 1;
@@ -592,12 +898,13 @@ void rprintf(enum logcode code, const char *format, ...)
 		 * we copy it into that extra null; if it doesn't, well,
 		 * all we lose is one byte.  */
 		memcpy(buf+len-sizeof ellipsis, ellipsis, sizeof ellipsis);
-		if (format[strlen(format)-1] == '\n') {
+		if (flen > 0 && format[flen-1] == '\n') {
 			buf[len-1] = '\n';
-		}
+		} else
+			len--;
 	}
 
-	rwrite(code, buf, len, 0);
+	rwrite(code, buf, (int)len, 0);
 }
 
 /* This is like rprintf, but it also tries to print some
@@ -612,28 +919,32 @@ void rsyserr(enum logcode code, int errcode, const char *format, ...)
 {
 	va_list ap;
 	char buf[BIGPATHBUFLEN];
-	size_t len;
+	size_t len = 0;
+	int n;
 
-	/* snprintf returns the would-have-been length on truncation, so
-	 * each cumulative call must be guarded; if not, sizeof buf - len
-	 * can underflow when promoted to size_t and the next call writes
-	 * past the buffer. */
-	len = snprintf(buf, sizeof buf, RSYNC_NAME ": [%s] ", who_am_i());
-
-	if (len < sizeof buf) {
-		va_start(ap, format);
-		len += vsnprintf(buf + len, sizeof buf - len, format, ap);
-		va_end(ap);
-	}
-
-	if (len < sizeof buf) {
-		len += snprintf(buf + len, sizeof buf - len,
-				": %s (%d)\n", strerror(errcode), errcode);
-	}
-	if (len >= sizeof buf)
+	/* snprintf returns a negative value on error or the would-have-been
+	 * length on truncation, so each cumulative call must be guarded; if not,
+	 * len can underflow or overflow sizeof buf and the next call writes past
+	 * the buffer. */
+	n = snprintf(buf, sizeof buf, RSYNC_NAME ": [%s] ", who_am_i());
+	if (n < 0 || (size_t)n >= sizeof buf - len)
 		exit_cleanup(RERR_MESSAGEIO);
+	len += (size_t)n;
 
-	rwrite(code, buf, len, 0);
+	va_start(ap, format);
+	n = vsnprintf(buf + len, sizeof buf - len, format, ap);
+	va_end(ap);
+	if (n < 0 || (size_t)n >= sizeof buf - len)
+		exit_cleanup(RERR_MESSAGEIO);
+	len += (size_t)n;
+
+	n = snprintf(buf + len, sizeof buf - len,
+		     ": %s (%d)\n", strerror(errcode), errcode);
+	if (n < 0 || (size_t)n >= sizeof buf - len)
+		exit_cleanup(RERR_MESSAGEIO);
+	len += (size_t)n;
+
+	rwrite(code, buf, (int)len, 0);
 }
 
 void rflush(enum logcode code)
@@ -643,12 +954,12 @@ void rflush(enum logcode code)
 	if (am_daemon || code == FLOG)
 		return;
 
-	if (!am_server && (code == FINFO || code == FCLIENT))
+	if (!am_server && msgs2stderr != 1 && (code == FINFO || code == FCLIENT))
 		f = stdout;
 	else
 		f = stderr;
 
-	fflush(f);
+	flush_log_stream(f);
 }
 
 void remember_initial_stats(void)
@@ -668,6 +979,7 @@ static void log_formatted(enum logcode code, const char *format, const char *op,
 			  const char *hlink)
 {
 	char buf[MAXPATHLEN+1024], buf2[MAXPATHLEN], fmt[LOG_FMT_SIZE];
+	char perm_buf[PERMSTRING_SIZE + 1], item_buf[32];
 	char *p, *s, *c;
 	const char *n;
 	size_t len, total;
@@ -724,14 +1036,16 @@ static void log_formatted(enum logcode code, const char *format, const char *op,
 			break;
 		case 'l':
 			strlcat(fmt, "s", sizeof fmt);
-			snprintf(buf2, sizeof buf2, fmt,
-				 do_big_num(F_LENGTH(file), humanize, NULL));
+			if (snprintf(buf2, sizeof buf2, fmt,
+				     do_big_num(F_LENGTH(file), humanize, NULL)) < 0)
+				exit_cleanup(RERR_MESSAGEIO);
 			n = buf2;
 			break;
 		case 'U':
 			strlcat(fmt, "u", sizeof fmt);
-			snprintf(buf2, sizeof buf2, fmt,
-				 uid_ndx ? F_OWNER(file) : 0);
+			if (snprintf(buf2, sizeof buf2, fmt,
+				     uid_ndx ? F_OWNER(file) : 0) < 0)
+				exit_cleanup(RERR_MESSAGEIO);
 			n = buf2;
 			break;
 		case 'G':
@@ -739,14 +1053,16 @@ static void log_formatted(enum logcode code, const char *format, const char *op,
 				n = "DEFAULT";
 			else {
 				strlcat(fmt, "u", sizeof fmt);
-				snprintf(buf2, sizeof buf2, fmt,
-					 F_GROUP(file));
+				if (snprintf(buf2, sizeof buf2, fmt,
+					     F_GROUP(file)) < 0)
+					exit_cleanup(RERR_MESSAGEIO);
 				n = buf2;
 			}
 			break;
 		case 'p':
 			strlcat(fmt, "d", sizeof fmt);
-			snprintf(buf2, sizeof buf2, fmt, (int)getpid());
+			if (snprintf(buf2, sizeof buf2, fmt, (int)getpid()) < 0)
+				exit_cleanup(RERR_MESSAGEIO);
 			n = buf2;
 			break;
 		case 'M':
@@ -755,9 +1071,8 @@ static void log_formatted(enum logcode code, const char *format, const char *op,
 				*c = '-';
 			break;
 		case 'B':
-			c = buf2 + MAXPATHLEN - PERMSTRING_SIZE - 1;
-			permstring(c, file->mode);
-			n = c + 1; /* skip the type char */
+			permstring(perm_buf, file->mode);
+			n = perm_buf + 1; /* skip the type char */
 			break;
 		case 'o':
 			n = op;
@@ -817,7 +1132,8 @@ static void log_formatted(enum logcode code, const char *format, const char *op,
 				strlcpy(buf2, "    ", sizeof buf2);
 			}
 			strlcat(fmt, "s", sizeof fmt);
-			snprintf(buf2 + 4, sizeof buf2 - 4, fmt, n);
+			if (snprintf(buf2 + 4, sizeof buf2 - 4, fmt, n) < 0)
+				exit_cleanup(RERR_MESSAGEIO);
 			n = buf2;
 			break;
 		case 'm':
@@ -841,8 +1157,9 @@ static void log_formatted(enum logcode code, const char *format, const char *op,
 			else
 				b = total_data_read - initial_data_read;
 			strlcat(fmt, "s", sizeof fmt);
-			snprintf(buf2, sizeof buf2, fmt,
-				 do_big_num(b, humanize, NULL));
+			if (snprintf(buf2, sizeof buf2, fmt,
+				     do_big_num(b, humanize, NULL)) < 0)
+				exit_cleanup(RERR_MESSAGEIO);
 			n = buf2;
 			break;
 		case 'C':
@@ -856,8 +1173,10 @@ static void log_formatted(enum logcode code, const char *format, const char *op,
 			if (!n) {
 				int sum_len = csum_len_for_type(always_checksum ? file_sum_nni->num : xfer_sum_nni->num,
 								always_checksum);
-				memset(buf2, ' ', sum_len*2);
-				buf2[sum_len*2] = '\0';
+				if (sum_len < 0 || (size_t)sum_len > (sizeof buf2 - 1) / 2)
+					exit_cleanup(RERR_MESSAGEIO);
+				memset(buf2, ' ', (size_t)sum_len * 2);
+				buf2[(size_t)sum_len * 2] = '\0';
 				n = buf2;
 			}
 			break;
@@ -866,7 +1185,7 @@ static void log_formatted(enum logcode code, const char *format, const char *op,
 				n = "*deleting  ";
 				break;
 			}
-			n  = c = buf2 + MAXPATHLEN - 32;
+			n = c = item_buf;
 			c[0] = iflags & ITEM_LOCAL_CHANGE
 			     ? iflags & ITEM_XNAME_FOLLOWS ? 'h' : 'c'
 			     : !(iflags & ITEM_TRANSFER) ? '.'
@@ -923,7 +1242,8 @@ static void log_formatted(enum logcode code, const char *format, const char *op,
 			continue;
 		if (n != buf2 && fmt[1]) {
 			strlcat(fmt, "s", sizeof fmt);
-			snprintf(buf2, sizeof buf2, fmt, n);
+			if (snprintf(buf2, sizeof buf2, fmt, n) < 0)
+				exit_cleanup(RERR_MESSAGEIO);
 			n = buf2;
 		}
 		len = strlen(n);
@@ -1023,7 +1343,7 @@ void maybe_log_item(struct file_struct *file, int iflags, int itemizing, const c
 void log_delete(const char *fname, int mode)
 {
 	static struct file_struct *file = NULL;
-	int len = strlen(fname);
+	size_t len = strlen(fname);
 	const char *fmt;
 
 	if (!file) {
@@ -1035,6 +1355,8 @@ void log_delete(const char *fname, int mode)
 #endif
 
 		bp = new_array0(char, FILE_STRUCT_LEN + extra_len + 1);
+		if (!bp)
+			out_of_memory("log_delete");
 		bp += extra_len;
 		file = (struct file_struct *)bp;
 	}
@@ -1048,7 +1370,7 @@ void log_delete(const char *fname, int mode)
 			 * the client requested as per-item output. */
 			if (S_ISDIR(mode))
 				len++; /* directories include trailing null */
-			send_msg(MSG_DELETED, fname, len, am_generator);
+			send_msg(MSG_DELETED, fname, (int)len, am_generator);
 		} else {
 			fmt = stdout_format_has_o_or_i ? stdout_format : "deleting %n";
 			log_formatted(FCLIENT, fmt, "del.", file, fname, ITEM_DELETED, NULL);

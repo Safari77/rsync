@@ -1,8 +1,10 @@
 import json
+from datetime import datetime, timedelta
 from functools import lru_cache
 import os
 import re
 import time
+from urllib.parse import urlencode
 
 from changes import select as select_changes
 from interop_network import NetworkError, decode, download_records, fetch
@@ -10,8 +12,12 @@ from interop_policy import ROLES
 
 API = 'https://api.github.com/repos/RsyncProject/rsync'
 WORKFLOW = 'RsyncProject/rsync/.github/workflows/interoperability-tests.yml@'
+CONTROLLER_FIELDS = ('control_run_id', 'control_attempt', 'control_sha')
 STARTUP_TIMEOUT = 1800
+CONTROLLER_POLL_CAP = 60
+CONTROLLER_LOOKBACK = 75 * 60
 TIMESTAMP = r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z'
+TIMESTAMP_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
 bound = None
 api_cache = {}
 
@@ -27,13 +33,18 @@ class PeerUnavailable(NetworkError):
 def api(path, array=False):
     key = path, array
     cached = api_cache.get(key)
-    try:
-        body, headers = fetch(API + path, os.environ['GH_TOKEN'],
-                              headers={'If-None-Match': cached[0]} if cached else {}, operation='Read CI identity')
-    except NetworkError as error:
-        if error.code == 304 and cached:
-            return cached[1]
-        raise
+    request_headers = {'If-None-Match': cached[0]} if cached else {}
+    for delay in (1, 2, None):
+        try:
+            body, headers = fetch(API + path, os.environ['GH_TOKEN'], headers=request_headers,
+                                  operation='Read CI identity')
+            break
+        except NetworkError as error:
+            if error.code == 304 and cached:
+                return cached[1]
+            if delay is None or not error.retryable:
+                raise
+            time.sleep(delay)
     if array:
         try:
             value = json.loads(body)
@@ -134,7 +145,9 @@ def source():
             or not re.fullmatch(TIMESTAMP, run.get('created_at', ''))
             or not isinstance(run.get('display_title'), str) or not run['display_title']):
         raise NetworkError('CI run does not match its event')
-    if not selected(run):
+    created = run['created_at']
+    # The controller makes its own selection before it can obtain authority.
+    if event_name == 'workflow_run' and not selected(run):
         raise NotSelected('CI has not selected interoperability')
     references = [item for item in run.get('referenced_workflows', []) if item.get('path', '').startswith(WORKFLOW)]
     deadline = time.monotonic() + 180
@@ -143,6 +156,8 @@ def source():
         run = api('/actions/runs/' + str(run_id))
         if run.get('run_attempt') != attempt:
             raise NetworkError('CI attempt changed during workflow selection')
+        if run.get('created_at') != created:
+            raise NetworkError('CI creation time changed during workflow selection')
         references = [item for item in run.get('referenced_workflows', []) if item.get('path', '').startswith(WORKFLOW)]
     if len(references) != 1 or not re.fullmatch(r'[0-9a-f]{40}', references[0].get('sha', '')):
         if not references:
@@ -150,8 +165,12 @@ def source():
         raise NetworkError('CI has an invalid interoperability workflow selection')
     if run.get('status') == 'completed':
         raise NotSelected('CI has already completed')
+    started = run.get('run_started_at')
+    if not isinstance(started, str) or not re.fullmatch(TIMESTAMP, started):
+        raise NetworkError('CI attempt has no valid start time')
     return dict(run_id=str(run_id), run_attempt=str(attempt), source_sha=references[0]['sha'],
-                head_sha=run['head_sha'], display_title=run['display_title'], created_at=run['created_at'])
+                head_sha=run['head_sha'], display_title=run['display_title'],
+                created_at=created, attempt_started_at=started)
 
 
 def identity():
@@ -226,8 +245,21 @@ def started_endpoints(jobs):
     return started
 
 
-def records(kind, roles=ROLES, run_id=None, timeout=600):
+def controller_binding(run):
+    run_id, attempt, sha = run.get('id'), run.get('run_attempt'), run.get('head_sha')
+    repository = run.get('repository')
+    if (run.get('path') != '.github/workflows/interoperability.yml'
+            or run.get('head_branch') != 'master' or run.get('event') != 'workflow_run'
+            or not isinstance(repository, dict) or repository.get('id') != 266877886
+            or type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1
+            or not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha)):
+        raise NetworkError('Controller does not match the trusted workflow revision')
+    return dict(control_run_id=str(run_id), control_attempt=str(attempt), control_sha=sha)
+
+
+def records(kind, roles=ROLES, control=None, timeout=600):
     state = identity()
+    run_id = state['run_id'] if control is None else control['control_run_id']
     expected = {artifact_name(kind, role): role for role in roles}
     checked = [None]
     started = {}
@@ -237,8 +269,12 @@ def records(kind, roles=ROLES, run_id=None, timeout=600):
             return
         checked[0] = now
         jobs = check_ci()
-        if run_id is not None and kind != 'result' and api('/actions/runs/' + run_id).get('status') == 'completed':
-            raise PeerUnavailable('Network controller has stopped')
+        if control is not None and kind != 'result':
+            current = api('/actions/runs/' + run_id)
+            if controller_binding(current) != control:
+                raise NetworkError('Controller attempt or revision changed')
+            if current.get('status') == 'completed':
+                raise PeerUnavailable('Network controller has stopped')
         if kind in ('public', 'enrolment'):
             current = started_endpoints(jobs)
             if (any(name in started and started[name] != value for name, value in current.items())
@@ -250,34 +286,37 @@ def records(kind, roles=ROLES, run_id=None, timeout=600):
             started.update(current)
             return advanced
     return {role: validate(record, state) for role, (record, _) in
-            download_records(run_id or state['run_id'], expected, timeout, progress=active).items()}
+            download_records(run_id, expected, timeout, progress=active).items()}
 
 
 def find_controller(exclude=None):
     state = source()
-    titles = {'Network controller', f"Network CI {state['run_id']} attempt {state['run_attempt']}"}
+    title = f"Network CI {state['run_id']} attempt {state['run_attempt']}"
+    created = max(datetime.strptime(state['created_at'], TIMESTAMP_FORMAT),
+                  datetime.strptime(state['attempt_started_at'], TIMESTAMP_FORMAT)
+                  - timedelta(seconds=CONTROLLER_LOOKBACK)).strftime(TIMESTAMP_FORMAT)
+    query = dict(branch='master', event='workflow_run', created='>=' + created, per_page=40)
     runs = []
     for page in range(1, 6):
-        listing = api('/actions/workflows/interoperability.yml/runs?branch=master&event=workflow_run'
-                      + '&per_page=20&page=' + str(page))
+        listing = api('/actions/workflows/interoperability.yml/runs?' + urlencode(dict(query, page=page)))
         batch = listing.get('workflow_runs')
         count = listing.get('total_count')
-        if (type(count) is not int or count < 0 or not isinstance(batch, list) or len(batch) > 20
+        if (type(count) is not int or count < 0 or not isinstance(batch, list)
+                or len(batch) > 40 or count < (page - 1) * 40 + len(batch)
                 or any(not isinstance(run, dict)
                        or not re.fullmatch(TIMESTAMP, run.get('created_at', '')) for run in batch)):
             raise NetworkError('Invalid controller run listing')
-        runs.extend(run for run in batch if run['created_at'] >= state['created_at'])
-        if len(batch) < 20 or any(run['created_at'] < state['created_at'] for run in batch):
+        runs.extend(run for run in batch if run['created_at'] >= created)
+        if len(batch) < 40 or count <= page * 40 or any(run['created_at'] < created for run in batch):
             break
     else:
         raise NetworkError('Controller run listing exceeds limit')
-    for run in sorted(runs, key=lambda value: value['id']):
-        if run.get('display_title') not in titles or str(run['id']) == exclude:
+    exact = [run for run in runs if run.get('display_title') == title and str(run.get('id')) != exclude]
+    candidates = exact or [run for run in runs if run.get('display_title') == 'Network controller']
+    for run in sorted(candidates, key=lambda value: value['id']):
+        if str(run.get('id')) == exclude:
             continue
-        if (run.get('path') != '.github/workflows/interoperability.yml'
-                or run.get('head_branch') != 'master' or run.get('event') != 'workflow_run'
-                or run.get('repository', {}).get('id') != 266877886):
-            raise NetworkError('Controller does not match the trusted workflow revision')
+        control = controller_binding(run)
         names = {'interoperability-context-attempt-' + str(run['run_attempt']),
                  'interoperability-context-' + str(run['run_attempt'])}
         listing = api('/actions/runs/' + str(run['id']) + '/artifacts?per_page=100')
@@ -289,14 +328,13 @@ def find_controller(exclude=None):
         if len(matches) != 1:
             raise NetworkError('Duplicate controller context')
         name = matches[0]['name']
-        metadata = download_records(str(run['id']), {name: None}, timeout=60)[None][0]
+        metadata = download_records(str(run['id']), {name: None}, timeout=60,
+                                    initial_listing=listing['artifacts'])[None][0]
         try:
             validate(metadata, {key: state[key] for key in ('run_id', 'run_attempt', 'source_sha')})
         except NetworkError:
             continue
-        if (metadata.get('control_run_id') != str(run['id'])
-                or metadata.get('control_attempt') != str(run['run_attempt'])
-                or metadata.get('control_sha') != run['head_sha']):
+        if any(metadata.get(key) != value for key, value in control.items()):
             raise NetworkError('Controller context has a different signing revision')
         return run
     return None
@@ -304,18 +342,23 @@ def find_controller(exclude=None):
 
 def controller():
     deadline = time.monotonic() + STARTUP_TIMEOUT
-    while time.monotonic() < deadline:
+    delay = 5
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         run = find_controller()
         if run is not None:
             if run.get('conclusion') in ('failure', 'cancelled', 'timed_out'):
                 raise PeerUnavailable('Network controller failed')
-            return str(run['id'])
-        time.sleep(5)
+            return controller_binding(run)
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, CONTROLLER_POLL_CAP)
     raise NetworkError('Trusted controller did not start')
 
 
-def published(kind, timeout=600):
-    return records(kind, (None,), controller(), timeout)[None]
+def published(kind, timeout=600, *, control=None):
+    return records(kind, (None,), controller() if control is None else control, timeout)[None]
 
 
 def write(root, kind, **data):

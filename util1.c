@@ -36,6 +36,7 @@ extern int modify_window;
 extern int relative_paths;
 extern int preserve_xattrs;
 extern int omit_link_times;
+extern int open_noatime;
 extern int preallocate_files;
 extern int operator_path_resolve;
 extern char *module_dir;
@@ -344,7 +345,7 @@ static int safe_read(int desc, char *ptr, size_t len)
 }
 
 /* Remove existing file @dest and reopen, creating a new file with @mode */
-static int unlink_and_reopen(const char *dest, mode_t mode)
+int open_copy_destination(const char *dest, mode_t mode)
 {
 	int ofd;
 
@@ -470,6 +471,89 @@ ssize_t rand_bytes(void* buf, size_t buflen)
 	return (ssize_t)total_read;
 }
 
+/* Resolve a regular per-directory basis below the selected destination root.
+ * Compute the requested ancestor from the destination name so missing
+ * containing directories don't change the result of a dry run. */
+int open_per_dir_basis(int root_fd, const char *dir, const char *fname,
+		       char *path, STRUCT_STAT *st)
+{
+#if defined AT_FDCWD && defined O_NOFOLLOW && defined O_DIRECTORY && !defined __CYGWIN__
+	char name[MAXPATHLEN], parent[MAXPATHLEN];
+	const char *slash, *leaf;
+	int len, dfd, fd = -1, e;
+	int flags = O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY | O_BINARY | O_CLOEXEC;
+	size_t prefix;
+	STRUCT_STAT before;
+
+	if (root_fd < 0) {
+		errno = EBADF;
+		return -1;
+	}
+	if (strlcpy(name, fname, sizeof name) >= sizeof name) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	if (*name == '/' || clean_fname(name, CFN_REFUSE_DOT_DOT_DIRS) < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	slash = strrchr(name, '/');
+	leaf = slash ? slash + 1 : name;
+	prefix = slash ? (size_t)(slash - name) : 0;
+	while (dir[0] == '.' && dir[1] == '.' && (dir[2] == '/' || dir[2] == '\0')) {
+		if (!prefix) {
+			errno = ENOENT;
+			return -1;
+		}
+		do {
+			prefix--;
+		} while (prefix && name[prefix] != '/');
+		dir += dir[2] == '/' ? 3 : 2;
+	}
+	if (strcmp(dir, ".") == 0)
+		dir++;
+	len = snprintf(parent, sizeof parent, "%.*s%s%s",
+		       (int)prefix, name, prefix && *dir ? "/" : "", dir);
+	if (len < 0 || (size_t)len >= sizeof parent
+	 || pathjoin(path, MAXPATHLEN, len ? parent : ".", leaf) >= MAXPATHLEN) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+
+	dfd = secure_relative_dirfd_at_beneath(root_fd, len ? parent : ".");
+	if (dfd < 0)
+		return -1;
+#ifdef O_NOATIME
+	if (open_noatime)
+		flags |= O_NOATIME;
+#endif
+	if (do_lstat_atfd(dfd, leaf, &before) == 0) {
+		if (S_ISREG(before.st_mode))
+			fd = openat(dfd, leaf, flags);
+		else
+			errno = ENOENT;
+	}
+	e = errno;
+	close(dfd);
+	errno = e;
+	if (fd < 0)
+		return -1;
+	if (do_fstat(fd, st) < 0)
+		e = errno;
+	else if (!S_ISREG(st->st_mode) || before.st_ino != st->st_ino || before.st_dev != st->st_dev)
+		e = EAGAIN;
+	else
+		return fd;
+	close(fd);
+	errno = e;
+	return -1;
+#else
+	(void)root_fd; (void)dir; (void)fname; (void)path; (void)st;
+	errno = ENOSYS;
+	return -1;
+#endif
+}
+
 /* Copy contents of file @source to file @dest with mode @mode.
  *
  * If @tmpfilefd is < 0, copy_file unlinks @dest and then opens a new
@@ -483,12 +567,9 @@ ssize_t rand_bytes(void* buf, size_t buflen)
  *
  * This is used in conjunction with the --temp-dir, --backup, and
  * --copy-dest options. */
-int copy_file(const char *source, const char *dest, int tmpfilefd, mode_t mode)
+int open_copy_source(const char *source)
 {
-	int ifd, ofd;
-	char buf[1024 * 8];
-	int len;   /* Number of bytes read into `buf'. */
-	OFF_T prealloc_len = 0, offset = 0;
+	int ifd;
 
 	/* For any hardened (non-chrooted) receiver, route the source open through
 	 * secure_relative_open so a parent-symlink on the source path (e.g.
@@ -532,10 +613,32 @@ int copy_file(const char *source, const char *dest, int tmpfilefd, mode_t mode)
 		return -1;
 	}
 
+	return ifd;
+}
+
+int copy_file(const char *source, const char *dest, int tmpfilefd, mode_t mode)
+{
+	int ifd = open_copy_source(source);
+
+	if (ifd < 0)
+		return -1;
+	return copy_file_from_fd(source, ifd, dest, tmpfilefd, mode, -1);
+}
+
+/* Own the already-open input; source is used only for diagnostics and
+ * attribute reporting. A nonnegative max_len copies exactly that many bytes
+ * and refuses a short input; a negative value copies through EOF. */
+int copy_file_from_fd(const char *source, int ifd, const char *dest, int tmpfilefd,
+		      mode_t mode, OFF_T max_len)
+{
+	int ofd, len = 0;
+	char buf[1024 * 8];
+	OFF_T prealloc_len = 0, offset = 0;
+
 	if (tmpfilefd >= 0) {
 		ofd = tmpfilefd;
 	} else {
-		ofd = unlink_and_reopen(dest, mode);
+		ofd = open_copy_destination(dest, mode);
 		if (ofd < 0) {
 			int save_errno = errno;
 			close(ifd);
@@ -553,14 +656,24 @@ int copy_file(const char *source, const char *dest, int tmpfilefd, mode_t mode)
 		if (do_fstat(ifd, &srcst) < 0)
 			rsyserr(FWARNING, errno, "fstat %s", full_fname(source));
 		else if (srcst.st_size > 0) {
-			prealloc_len = do_fallocate(ofd, 0, srcst.st_size);
-			if (prealloc_len < 0)
-				rsyserr(FWARNING, errno, "do_fallocate %s", full_fname(dest));
+			OFF_T reserve_len = max_len >= 0 && srcst.st_size > max_len
+				? max_len : srcst.st_size;
+			if (reserve_len > 0) {
+				prealloc_len = do_fallocate(ofd, 0, reserve_len);
+				if (prealloc_len < 0)
+					rsyserr(FWARNING, errno, "do_fallocate %s", full_fname(dest));
+			}
 		}
 	}
 #endif
 
-	while ((len = safe_read(ifd, buf, sizeof buf)) > 0) {
+	while (max_len < 0 || offset < max_len) {
+		size_t wanted = sizeof buf;
+		if (max_len >= 0 && max_len - offset < (OFF_T)wanted)
+			wanted = (size_t)(max_len - offset);
+		len = safe_read(ifd, buf, (int)wanted);
+		if (len <= 0)
+			break;
 		if (full_write(ofd, buf, len) < 0) {
 			int save_errno = errno;
 			rsyserr(FERROR_XFER, errno, "write %s", full_fname(dest));
@@ -570,6 +683,14 @@ int copy_file(const char *source, const char *dest, int tmpfilefd, mode_t mode)
 			return -1;
 		}
 		offset += len;
+	}
+
+	if (len == 0 && max_len >= 0 && offset < max_len) {
+		errno = EIO;
+		rsyserr(FERROR_XFER, errno, "source %s shrank while copying", full_fname(source));
+		close(ifd);
+		close(ofd);
+		return -1;
 	}
 
 	if (len < 0) {
@@ -607,9 +728,23 @@ int copy_file(const char *source, const char *dest, int tmpfilefd, mode_t mode)
 	/* Read the source xattrs through the held source fd (ifd) and set them
 	 * through ofd while both are still held, so a parent-symlink race can't
 	 * redirect the read out of tree or the write onto a file outside it. */
-	if (preserve_xattrs)
-		copy_xattrs(source, ifd, dest, ofd);
+	if (preserve_xattrs && copy_xattrs(source, ifd, dest, ofd) < 0) {
+		int save_errno = errno;
+		close(ofd);
+		close(ifd);
+		errno = save_errno;
+		return -1;
+	}
 #endif
+
+	if (do_fsync && fsync(ofd) < 0) {
+		int save_errno = errno;
+		rsyserr(FERROR, errno, "fsync failed on %s", full_fname(dest));
+		close(ofd);
+		close(ifd);
+		errno = save_errno;
+		return -1;
+	}
 
 	if (close(ifd) < 0) {
 		rsyserr(FWARNING, errno, "close failed on %s",
@@ -1174,20 +1309,14 @@ size_t pathjoin(char *dest, size_t destsize, const char *p1, const char *p2)
 	return len;
 }
 
-/* Join any number of strings together, putting them in "dest".  The return
- * value is the length of all the strings, regardless of whether the null-
- * terminated whole fits in destsize.  Your list of string pointers must end
- * with a NULL to indicate the end of the list. */
-size_t stringjoin(char *dest, size_t destsize, ...)
+/* Join up to count parts, stopping at the first NULL. Return the full
+ * length even if the result is truncated. */
+size_t stringjoin(char *dest, size_t destsize, const char *const *parts, size_t count)
 {
-	va_list ap;
 	size_t len, ret = 0;
 	const char *src;
 
-	va_start(ap, destsize);
-	while (1) {
-		if (!(src = va_arg(ap, const char *)))
-			break;
+	for (; count && (src = *parts++) != NULL; count--) {
 		len = strlen(src);
 		ret += len;
 		if (destsize > 1) {
@@ -1198,8 +1327,8 @@ size_t stringjoin(char *dest, size_t destsize, ...)
 			dest += len;
 		}
 	}
-	*dest = '\0';
-	va_end(ap);
+	if (destsize)
+		*dest = '\0';
 
 	return ret;
 }
@@ -1598,11 +1727,11 @@ char *normalize_path(char *path, BOOL force_newbuf, unsigned int *len_ptr)
 	unsigned int len;
 
 	if (*path != '/') { /* Make path absolute. */
-		int len = strlen(path);
-		if (curr_dir_len + 1 + len >= sizeof curr_dir)
+		int path_len = strlen(path);
+		if (curr_dir_len + 1 + path_len >= sizeof curr_dir)
 			return NULL;
 		curr_dir[curr_dir_len] = '/';
-		memcpy(curr_dir + curr_dir_len + 1, path, len + 1);
+		memcpy(curr_dir + curr_dir_len + 1, path, path_len + 1);
 		path = strdup(curr_dir);
 		curr_dir[curr_dir_len] = '\0';
 	} else if (force_newbuf)

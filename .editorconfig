@@ -1,9 +1,14 @@
 root = true
 
-[**.{c,h}]
-charset = utf-8
-indent_size = 4
-tab_width = 4
+[*.{c,h}]
+indent_style = tab
+indent_size = 8
+tab_width = 8
 indent_style = tab
 trim_trailing_whitespace = true
 insert_final_newline = true
+
+[{popt,zlib,rsync-web}/**]
+indent_style = unset
+indent_size = unset
+tab_width = unset

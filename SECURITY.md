@@ -47,6 +47,8 @@ GitHub advisories are the public record for vulnerabilities handled by the proje
 
 Peer-supplied file lists, checksums, arguments, filters, messages and metadata are untrusted. A security boundary exists whenever rsync has more filesystem or process authority than the peer or another user who can change a path it resolves. This applies to local transfers, remote-shell transfers, daemon modules and restricted `rrsync` commands.
 
+Per-directory alternate destinations are local-only. Rsync resolves their basis candidates below a held descriptor for the selected destination directory. The feature does not extend daemon or restricted-shell path access.
+
 Where the operating system supports them, rsync uses held directory descriptors and `*at()` operations to confine security-sensitive path resolution. The remaining platform limits are:
 - a platform without a usable search-only directory descriptor fails closed when safe parent traversal is unavailable;
 - nested socket creation fails closed without a confined primitive, while some special-file creation retains a path-based fallback on systems without the required `*at()` operation;
@@ -54,6 +56,8 @@ Where the operating system supports them, rsync uses held directory descriptors 
 - Cygwin rejects static out-of-tree symlinks but its directory descriptors do not pin directory inodes, so local parent-swap races remain possible;
 - `rrsync` can preserve a validated inode across `exec` through `/proc/self/fd` on Linux; other platforms retain realpath validation without that inode pin;
 - `--insecure-links` and a daemon module's `insecure links = yes` deliberately restore legacy symlink-following behaviour.
+
+Holding a directory descriptor does not pin every entry in that directory or provide a consistent snapshot of a tree being modified during a transfer.
 
 Daemon authentication proves knowledge of a shared secret but does not encrypt the connection. Legacy clients can negotiate MD4 or MD5. Operators who require a strong digest should set `auth digest = sha256`; sensitive transfers should use SSH or verified TLS.
 

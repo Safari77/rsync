@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -47,20 +46,12 @@ openssl_env = {
 }
 openssl_env.pop('RSYNC_SSL_SKIP_HOSTNAME_CHECK', None)
 
-unfixed = executable(
-    openssl_dir / 'unfixed',
-    re.sub(r'(?m)^(\s*)validate_ssl_hostname .*$', r'\1:',
-           (SRCDIR / 'rsync-ssl').read_text()),
-)
-evil_host = 'localhost INJECTED_OPENSSL_ARG'
-evil_helper = ['--HELPER', evil_host, 'rsync', '--server', '--daemon', '.']
-invoke(unfixed, evil_helper, openssl_env)
-captured = openssl_args.read_text().splitlines() if openssl_args.exists() else []
-if 'INJECTED_OPENSSL_ARG' not in captured:
-    test_fail(f'unsafe control did not inject an OpenSSL argument: {captured}')
-result = invoke(SRCDIR / 'rsync-ssl', evil_helper, openssl_env)
-if result.returncode == 0 or 'invalid rsync-ssl hostname' not in result.stdout:
-    test_fail(f'crafted hostname was not rejected:\n{result.stdout}')
+invalid_helper = ['--HELPER', 'invalid host.example', *helper[2:]]
+result = invoke(SRCDIR / 'rsync-ssl', invalid_helper, openssl_env)
+if result.returncode != 1 or 'invalid rsync-ssl hostname' not in result.stdout:
+    test_fail(f'invalid hostname was not rejected:\n{result.stdout}')
+if openssl_args.exists():
+    test_fail('OpenSSL was started for an invalid hostname')
 
 def openssl_run(env):
     unlink_if_exists(openssl_args)
@@ -75,6 +66,25 @@ if '-verify_hostname' in captured:
     test_fail(f'hostname opt-out retained -verify_hostname: {captured}')
 if not {'-servername', 'localhost', '-CAfile'} <= set(captured):
     test_fail(f'hostname opt-out removed SNI or chain verification: {captured}')
+
+fake_gnutls = executable(base / 'gnutls-cli', '#!/bin/sh\nprintf "%s\\n" "$@"\n')
+gnutls_env = {name: value for name, value in os.environ.items()
+              if not name.startswith('RSYNC_SSL_')}
+gnutls_env.update(RSYNC_SSL_TYPE='gnutls', RSYNC_SSL_GNUTLS=str(fake_gnutls),
+                  RSYNC_SSL_CA_CERT=str(base / 'ca cert.pem'),
+                  RSYNC_SSL_CERT=str(base / 'client cert.pem'),
+                  RSYNC_SSL_KEY=str(base / 'client key.pem'), RSYNC_PORT='8874')
+result = invoke(SRCDIR / 'rsync-ssl', helper, gnutls_env)
+expected = ['--logfile=/dev/null', f'--x509certfile={gnutls_env["RSYNC_SSL_CERT"]}',
+            f'--x509keyfile={gnutls_env["RSYNC_SSL_KEY"]}',
+            f'--x509cafile={gnutls_env["RSYNC_SSL_CA_CERT"]}', '--port=8874', 'localhost']
+if result.returncode or result.stdout.splitlines() != expected:
+    test_fail(f'GnuTLS did not receive the certificate paths and endpoint as separate arguments:\n{result.stdout}')
+
+gnutls_env.pop('RSYNC_SSL_CA_CERT')
+result = invoke(SRCDIR / 'rsync-ssl', helper, gnutls_env)
+if result.returncode != 1 or 'gnutls-cli requires RSYNC_SSL_CA_CERT' not in result.stdout:
+    test_fail(f'GnuTLS without a CA was not refused:\n{result.stdout}')
 
 stunnel_dir = base / 'stunnel'
 stunnel_dir.mkdir()

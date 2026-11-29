@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import urllib.error
 import zipfile
 
@@ -19,6 +19,12 @@ import interop_network as network
 from interop_policy import PORTS, QUARANTINE, ROLES, update_policy
 
 broker = runpy.run_path(str(Path(__file__).with_name('interop-broker.py')))
+host = runpy.run_path(str(Path(__file__).with_name('interop-host.py')))
+
+
+def controller_run():
+    return dict(id=456, run_attempt=1, path='.github/workflows/interoperability.yml', head_branch='master',
+                event='workflow_run', head_sha='c' * 40, status='in_progress', repository=dict(id=266877886))
 
 
 class Network(unittest.TestCase):
@@ -94,6 +100,7 @@ class Network(unittest.TestCase):
         run = dict(id=123, run_attempt=2, path='.github/workflows/ci.yml', name='CI', event='pull_request',
                    repository=dict(id=266877886), head_repository=dict(id=999), head_sha='b' * 40,
                    display_title='testsuite, ci: rework tests', created_at='2026-11-14T00:00:00Z',
+                   run_started_at='2026-11-14T00:05:00Z',
                    pull_requests=[dict(number=1, base=dict(sha='c' * 40, repo=dict(id=266877886)),
                                        head=dict(sha='d' * 40, repo=dict(id=999)))],
                    referenced_workflows=[dict(path=ci.WORKFLOW + 'a' * 40, sha='a' * 40)])
@@ -110,6 +117,7 @@ class Network(unittest.TestCase):
             self.fail('Unexpected API request: ' + path)
         with patch.object(ci, 'api', side_effect=production):
             self.assertEqual(ci.identity(), self.state)
+            self.assertEqual(ci.source().get('attempt_started_at'), '2026-11-14T00:05:00Z')
         ci.source.cache_clear()
         docs = dict(run, referenced_workflows=[])
         def documentation(path, array=False):
@@ -131,6 +139,24 @@ class Network(unittest.TestCase):
             ci.source()
         ci.source.cache_clear()
         with patch.object(ci, 'api', return_value=dict(without_reference, display_title='')), self.assertRaises(network.NetworkError):
+            ci.source()
+        for started in (None, 'invalid'):
+            response = dict(run, event='push', run_started_at=started)
+            with self.subTest(started=started), patch.object(ci, 'api', return_value=response), \
+                    self.assertRaisesRegex(network.NetworkError, 'CI attempt has no valid start time'):
+                ci.source()
+
+    def test_ci_creation_time_cannot_change_during_workflow_selection(self):
+        ci.source.cache_clear()
+        self.addCleanup(ci.source.cache_clear)
+        run = dict(id=123, run_attempt=2, path='.github/workflows/ci.yml', name='CI', event='push',
+                   repository=dict(id=266877886), head_sha='b' * 40, display_title='build',
+                   created_at='2026-11-14T00:00:00Z', run_started_at='2026-11-14T00:05:00Z',
+                   referenced_workflows=[], status='in_progress')
+        changed = dict(run, created_at='2026-11-14T00:01:00Z',
+                       referenced_workflows=[dict(path=ci.WORKFLOW + 'a' * 40, sha='a' * 40)])
+        with patch.object(ci, 'api', side_effect=[run, changed]), patch.object(time, 'sleep'), \
+                self.assertRaisesRegex(network.NetworkError, 'creation time changed'):
             ci.source()
 
     def test_controller_uses_trusted_change_selection(self):
@@ -172,9 +198,52 @@ class Network(unittest.TestCase):
                 network.NetworkError, 'JSON object'):
             ci.api('/actions/runs/1')
 
+    def test_api_retries_transient_reads(self):
+        responses = [network.NetworkError('Read CI identity: connection failed', retryable=True),
+                     network.NetworkError('Read CI identity: HTTP 502', 502, retryable=True),
+                     (b'{"id": 123}', {})]
+        with patch.dict(ci.api_cache, clear=True), patch.object(ci, 'fetch', side_effect=responses) as fetch, \
+                patch.object(time, 'sleep') as sleep:
+            self.assertEqual(ci.api('/actions/runs/123'), {'id': 123})
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+
+    def test_api_exhausted_retries_do_not_use_cache(self):
+        path = '/actions/runs/123'
+        cached = {(path, False): ('v1', {'id': 123})}
+        unavailable = network.NetworkError('Read CI identity: HTTP 503', 503, retryable=True)
+        with patch.dict(ci.api_cache, cached, clear=True), \
+                patch.object(ci, 'fetch', side_effect=unavailable) as fetch, patch.object(time, 'sleep') as sleep:
+            with self.assertRaisesRegex(network.NetworkError, 'Read CI identity: HTTP 503'):
+                ci.api(path)
+            self.assertEqual(ci.api_cache, cached)
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+
+    def test_api_does_not_retry_permanent_errors(self):
+        for code in (401, 403, 404):
+            with self.subTest(code=code), patch.dict(ci.api_cache, clear=True), \
+                    patch.object(ci, 'fetch', side_effect=network.NetworkError('Denied', code)) as fetch, \
+                    patch.object(time, 'sleep') as sleep, self.assertRaises(network.NetworkError):
+                ci.api('/actions/runs/123')
+            fetch.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_api_revalidates_cache_after_retry(self):
+        path = '/actions/runs/123'
+        record = {'id': 123}
+        responses = [network.NetworkError('Read CI identity: HTTP 502', 502, retryable=True),
+                     network.NetworkError('Not modified', 304)]
+        with patch.dict(ci.api_cache, {(path, False): ('v1', record)}, clear=True), \
+                patch.object(ci, 'fetch', side_effect=responses) as fetch, patch.object(time, 'sleep') as sleep:
+            self.assertEqual(ci.api(path), record)
+        sent = call(ci.API + path, 'fixture', headers={'If-None-Match': 'v1'}, operation='Read CI identity')
+        self.assertEqual(fetch.call_args_list, [sent, sent])
+        sleep.assert_called_once_with(1)
+
     def test_controller_discovery_requires_trusted_code_and_exact_attempt(self):
         origin = dict(self.state, head_sha='b' * 40, display_title='testsuite, ci: rework tests',
-                      created_at='2026-11-14T00:00:00Z')
+                      created_at='2026-11-14T00:00:00Z', attempt_started_at='2026-11-14T00:00:00Z')
         metadata = dict(self.state, control_run_id='456', control_attempt='1', control_sha='c' * 40)
         titles = ('Network controller', 'Network CI 123 attempt 2')
         for title in titles:
@@ -185,7 +254,7 @@ class Network(unittest.TestCase):
                     patch.object(ci, 'api', side_effect=[dict(total_count=1, workflow_runs=[run]),
                         dict(total_count=1, artifacts=[dict(name='interoperability-context-1', expired=False)])]), \
                     patch.object(ci, 'download_records', return_value={None: (metadata, b'{}')}):
-                self.assertEqual(ci.controller(), '456')
+                self.assertEqual(ci.controller(), dict(control_run_id='456', control_attempt='1', control_sha='c' * 40))
         for field, value in dict(head_branch='untrusted', event='pull_request', repository=dict(id=1)).items():
             with self.subTest(field=field), patch.object(ci, 'source', return_value=origin), \
                     patch.object(ci, 'api', return_value=dict(
@@ -194,7 +263,7 @@ class Network(unittest.TestCase):
 
     def test_first_controller_context_survives_a_later_duplicate(self):
         origin = dict(self.state, head_sha='b' * 40, display_title='testsuite, ci: rework tests',
-                      created_at='2026-11-14T00:00:00Z')
+                      created_at='2026-11-14T00:00:00Z', attempt_started_at='2026-11-14T00:00:00Z')
         run = dict(id=456, run_attempt=1, path='.github/workflows/interoperability.yml', head_branch='master',
                    event='workflow_run', display_title='Network controller',
                    repository=dict(id=266877886),
@@ -206,31 +275,194 @@ class Network(unittest.TestCase):
                 dict(total_count=2, workflow_runs=[duplicate, run]),
                 dict(total_count=1, artifacts=[dict(name='interoperability-context-1', expired=False)])]), \
                 patch.object(ci, 'download_records', return_value={None: (metadata, b'{}')}):
-            self.assertEqual(ci.controller(), '456')
+            self.assertEqual(ci.controller()['control_run_id'], '456')
 
-    def test_controller_listing_is_paged_and_bounded_to_the_ci_run(self):
-        origin = dict(self.state, head_sha='b' * 40, display_title='current',
-                      created_at='2026-11-14T00:00:20Z')
+    def test_controller_context_reuses_artefact_listing(self):
+        origin = dict(self.state, created_at='2026-11-14T00:00:00Z',
+                      attempt_started_at='2026-11-14T00:00:00Z')
+        controller = dict(id=456, run_attempt=1, path='.github/workflows/interoperability.yml', head_branch='master',
+                          event='workflow_run', display_title='Network controller', repository=dict(id=266877886),
+                          head_sha='c' * 40, status='in_progress', created_at='2026-11-14T00:00:01Z')
+        runs = dict(total_count=1, workflow_runs=[controller])
+        listing = dict(total_count=1, artifacts=[dict(id=900, name='interoperability-context-attempt-1', expired=False)])
+        context = dict(self.state, control_run_id='456', control_attempt='1', control_sha='c' * 40)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as archive:
+            archive.writestr('context.json', json.dumps(context))
+
+        discovery = ci.API + '/actions/workflows/interoperability.yml/runs?'
+        artefacts = ci.API + '/actions/runs/456/artifacts?per_page=100'
+        download = ci.API + '/actions/artifacts/900/zip'
+        for delayed in (False, True):
+            requests = []
+
+            def fetch(url, *args, **kwargs):
+                requests.append(url)
+                if url.startswith(discovery):
+                    return json.dumps(runs).encode(), {}
+                if url == artefacts:
+                    return json.dumps(listing).encode(), {}
+                if url == download:
+                    if delayed and requests.count(download) == 1:
+                        raise network.NetworkError('Archive not ready', 404)
+                    return buffer.getvalue(), {}
+                self.fail('Unexpected API request: ' + url)
+
+            with self.subTest(delayed=delayed), patch.dict(ci.api_cache, clear=True), \
+                    patch.object(ci, 'source', return_value=origin), patch.object(ci, 'fetch', side_effect=fetch), \
+                    patch.object(network, 'fetch', side_effect=fetch), patch.object(time, 'sleep'):
+                self.assertEqual(ci.controller()['control_run_id'], '456')
+                expected = [artefacts, download, artefacts, download] if delayed else [artefacts, download]
+                self.assertTrue(requests[0].startswith(discovery))
+                self.assertEqual(requests[1:], expected)
+
+    def test_controller_created_before_attempt_start_avoids_other_artefacts(self):
+        origin = dict(self.state, created_at='2026-11-14T00:00:00Z',
+                      attempt_started_at='2026-11-14T00:00:20Z')
+        target = dict(id=456, run_attempt=1, path='.github/workflows/interoperability.yml',
+                      head_branch='master', event='workflow_run',
+                      display_title='Network CI 123 attempt 2', repository=dict(id=266877886),
+                      head_sha='c' * 40, status='in_progress', created_at='2026-11-14T00:00:10Z')
+        unrelated = [dict(target, id=400 + index, display_title='Network controller',
+                          created_at='2026-11-14T00:00:05Z') for index in range(20)]
+        context = dict(self.state, control_run_id='456', control_attempt='1', control_sha='c' * 40)
+
+        def response(path):
+            if path.startswith('/actions/workflows/interoperability.yml/runs?'):
+                self.assertIn('created=%3E%3D2026-11-14T00%3A00%3A00Z', path)
+                self.assertIn('per_page=40', path)
+                return dict(total_count=21, workflow_runs=[target, *unrelated])
+            if path == '/actions/runs/456/artifacts?per_page=100':
+                return dict(total_count=1, artifacts=[dict(
+                    name='interoperability-context-attempt-1', expired=False)])
+            self.fail('Unrelated controller artefact read: ' + path)
+
+        with patch.object(ci, 'source', return_value=origin), patch.object(ci, 'api', side_effect=response) as api, \
+                patch.object(ci, 'download_records', return_value={None: (context, b'{}')}):
+            self.assertEqual(ci.controller()['control_run_id'], '456')
+        self.assertEqual(api.call_count, 2)
+
+    def test_late_rerun_does_not_scan_from_original_ci_creation(self):
+        origin = dict(self.state, created_at='2026-11-01T00:00:00Z',
+                      attempt_started_at='2026-11-14T00:05:00Z')
+        target = dict(id=456, run_attempt=1, path='.github/workflows/interoperability.yml',
+                      head_branch='master', event='workflow_run', display_title='Network CI 123 attempt 2',
+                      repository=dict(id=266877886), head_sha='c' * 40, status='in_progress',
+                      created_at='2026-11-14T00:04:00Z')
+        context = dict(self.state, control_run_id='456', control_attempt='1', control_sha='c' * 40)
+
+        def response(path):
+            if path.startswith('/actions/workflows/interoperability.yml/runs?'):
+                self.assertIn('created=%3E%3D2026-11-13T22%3A50%3A00Z', path)
+                return dict(total_count=1, workflow_runs=[target])
+            if path == '/actions/runs/456/artifacts?per_page=100':
+                return dict(total_count=1, artifacts=[dict(
+                    name='interoperability-context-attempt-1', expired=False)])
+            self.fail('Unexpected API request: ' + path)
+
+        with patch.object(ci, 'source', return_value=origin), patch.object(ci, 'api', side_effect=response) as api, \
+                patch.object(ci, 'download_records', return_value={None: (context, b'{}')}):
+            self.assertEqual(ci.controller()['control_run_id'], '456')
+        self.assertEqual(api.call_count, 2)
+
+    def test_late_rerun_excludes_stale_controller_runs(self):
+        origin = dict(self.state, created_at='2026-11-01T00:00:00Z',
+                      attempt_started_at='2026-11-14T00:05:00Z')
+        stale = dict(id=456, run_attempt=1, path='.github/workflows/interoperability.yml',
+                     head_branch='master', event='workflow_run', display_title='Network CI 123 attempt 2',
+                     repository=dict(id=266877886), head_sha='c' * 40, status='in_progress',
+                     created_at='2026-11-13T22:49:59Z')
+        with patch.object(ci, 'source', return_value=origin), \
+                patch.object(ci, 'api', return_value=dict(total_count=1, workflow_runs=[stale])) as api:
+            self.assertIsNone(ci.find_controller())
+        api.assert_called_once()
+
+    def test_exact_controller_without_context_does_not_use_legacy_run(self):
+        origin = dict(self.state, created_at='2026-11-14T00:00:00Z',
+                      attempt_started_at='2026-11-14T00:00:20Z')
+        exact = dict(id=456, run_attempt=1, path='.github/workflows/interoperability.yml',
+                     head_branch='master', event='workflow_run', display_title='Network CI 123 attempt 2',
+                     repository=dict(id=266877886), head_sha='c' * 40, status='in_progress',
+                     created_at='2026-11-14T00:00:10Z')
+        legacy = dict(exact, id=455, display_title='Network controller')
+
+        def response(path):
+            if path.startswith('/actions/workflows/interoperability.yml/runs?'):
+                return dict(total_count=2, workflow_runs=[exact, legacy])
+            if path == '/actions/runs/456/artifacts?per_page=100':
+                return dict(total_count=0, artifacts=[])
+            self.fail('Unrelated controller artefact read: ' + path)
+
+        with patch.object(ci, 'source', return_value=origin), \
+                patch.object(ci, 'api', side_effect=response) as api:
+            self.assertIsNone(ci.find_controller())
+        self.assertEqual(api.call_count, 2)
+
+    def test_full_controller_listing_does_not_request_an_empty_page(self):
+        origin = dict(self.state, created_at='2026-11-14T00:00:00Z',
+                      attempt_started_at='2026-11-14T00:00:20Z')
         unrelated = [dict(id=500 + index, created_at='2026-11-14T00:00:30Z',
-                          display_title='other') for index in range(20)]
+                          display_title='other') for index in range(40)]
+        with patch.object(ci, 'source', return_value=origin), \
+                patch.object(ci, 'api', return_value=dict(total_count=40, workflow_runs=unrelated)) as api:
+            self.assertIsNone(ci.find_controller())
+        api.assert_called_once()
+
+    def test_controller_discovery_backs_off_without_extending_startup(self):
+        controller = dict(controller_run(), conclusion=None)
+        with patch.object(ci, 'find_controller', side_effect=[None, None, None, None, None, controller]), \
+                patch.object(time, 'monotonic', side_effect=[0, 0, 5, 15, 35, 75, 135]), \
+                patch.object(time, 'sleep') as sleep:
+            self.assertEqual(ci.controller()['control_run_id'], '456')
+        self.assertEqual(sleep.call_args_list, [call(5), call(10), call(20), call(40), call(60)])
+
+    def test_controller_discovery_stops_at_the_original_deadline(self):
+        with patch.object(ci, 'find_controller', return_value=None) as find, \
+                patch.object(time, 'monotonic', side_effect=[0, ci.STARTUP_TIMEOUT - 2, ci.STARTUP_TIMEOUT]), \
+                patch.object(time, 'sleep') as sleep, \
+                self.assertRaisesRegex(network.NetworkError, 'Trusted controller did not start'):
+            ci.controller()
+        find.assert_called_once_with()
+        sleep.assert_called_once_with(2)
+
+    def test_controller_discovery_bounds_long_queue_polling(self):
+        now = [0]
+        def sleep(seconds):
+            now[0] += seconds
+        with patch.object(ci, 'find_controller', return_value=None) as find, \
+                patch.object(time, 'monotonic', side_effect=lambda: now[0]), \
+                patch.object(time, 'sleep', side_effect=sleep), \
+                self.assertRaisesRegex(network.NetworkError, 'Trusted controller did not start'):
+            ci.controller()
+        self.assertEqual(now[0], ci.STARTUP_TIMEOUT)
+        self.assertEqual(find.call_count, 33)
+
+    def test_controller_listing_is_scoped_to_ci_creation(self):
+        origin = dict(self.state, head_sha='b' * 40, display_title='current',
+                      created_at='2026-11-14T00:00:00Z', attempt_started_at='2026-11-14T00:00:20Z')
+        unrelated = [dict(id=500 + index, created_at='2026-11-14T00:00:30Z',
+                          display_title='other') for index in range(40)]
         current = dict(id=456, run_attempt=1, path='.github/workflows/interoperability.yml',
-                       head_branch='master', event='workflow_run', display_title='Network controller',
+                       head_branch='master', event='workflow_run', display_title='Network CI 123 attempt 2',
                        repository=dict(id=266877886), head_sha='c' * 40, status='in_progress',
                        created_at='2026-11-14T00:00:21Z')
-        older = dict(current, id=455, created_at='2026-11-14T00:00:19Z')
+        older = dict(current, id=455, display_title='Network controller', created_at='2026-11-14T00:00:19Z')
         artifact = dict(total_count=1, artifacts=[dict(name='interoperability-context-1', expired=False)])
         metadata = dict(self.state, control_run_id='456', control_attempt='1', control_sha='c' * 40)
         with patch.object(ci, 'source', return_value=origin), patch.object(ci, 'api', side_effect=[
-                dict(total_count=22, workflow_runs=unrelated),
-                dict(total_count=22, workflow_runs=[current, older]), artifact]) as api, \
+                dict(total_count=42, workflow_runs=unrelated),
+                dict(total_count=42, workflow_runs=[current, older]), artifact]) as api, \
                 patch.object(ci, 'download_records', return_value={None: (metadata, b'{}')}):
-            self.assertEqual(ci.controller(), '456')
-        self.assertIn('per_page=20&page=1', api.call_args_list[0][0][0])
-        self.assertIn('per_page=20&page=2', api.call_args_list[1][0][0])
+            self.assertEqual(ci.controller()['control_run_id'], '456')
+        self.assertIn('per_page=40&page=1', api.call_args_list[0][0][0])
+        self.assertIn('per_page=40&page=2', api.call_args_list[1][0][0])
+        for request in api.call_args_list[:2]:
+            self.assertIn('created=%3E%3D2026-11-14T00%3A00%3A00Z', request[0][0])
+        self.assertEqual(api.call_args_list[2][0][0], '/actions/runs/456/artifacts?per_page=100')
 
     def test_controller_title_collision_uses_the_context_identity(self):
         origin = dict(self.state, head_sha='b' * 40, display_title='same title',
-                      created_at='2026-11-14T00:00:00Z')
+                      created_at='2026-11-14T00:00:00Z', attempt_started_at='2026-11-14T00:00:00Z')
         run = dict(run_attempt=1, path='.github/workflows/interoperability.yml', head_branch='master',
                    event='workflow_run', display_title='Network controller',
                    repository=dict(id=266877886), head_sha='c' * 40, status='in_progress',
@@ -247,14 +479,16 @@ class Network(unittest.TestCase):
                     patch.object(ci, 'download_records', side_effect=[
                         {None: (stale_metadata, b'{}')}, {None: (current_metadata, b'{}')}]) as download, \
                     patch.object(time, 'sleep'):
-                self.assertEqual(ci.controller(), '456')
+                self.assertEqual(ci.controller()['control_run_id'], '456')
             self.assertEqual(download.call_args[0][:2], ('456', {name: None}))
 
     def test_controller_listing_rejects_invalid_or_truncated_results(self):
-        origin = dict(self.state, head_sha='b' * 40, created_at='2026-11-14T00:00:00Z')
+        origin = dict(self.state, head_sha='b' * 40, created_at='2026-11-14T00:00:00Z',
+                      attempt_started_at='2026-11-14T00:00:00Z')
         recent = dict(id=500, created_at='2026-11-14T00:00:30Z', display_title='other')
         invalid = [dict(workflow_runs=[]), dict(total_count=1, workflow_runs=None),
-                   dict(total_count=21, workflow_runs=[recent] * 21),
+                   dict(total_count=41, workflow_runs=[recent] * 41),
+                   dict(total_count=1, workflow_runs=[recent] * 2),
                    dict(total_count=1, workflow_runs=[dict(recent, created_at='invalid')])]
         for value in invalid:
             with self.subTest(listing=value), patch.object(ci, 'source', return_value=origin), \
@@ -262,7 +496,7 @@ class Network(unittest.TestCase):
                     self.assertRaisesRegex(network.NetworkError, 'Invalid controller run listing'):
                 ci.find_controller()
         with patch.object(ci, 'source', return_value=origin), \
-                patch.object(ci, 'api', return_value=dict(total_count=101, workflow_runs=[recent] * 20)) as api, \
+                patch.object(ci, 'api', return_value=dict(total_count=201, workflow_runs=[recent] * 40)) as api, \
                 self.assertRaisesRegex(network.NetworkError, 'Controller run listing exceeds limit'):
             ci.find_controller()
         self.assertEqual(api.call_count, 5)
@@ -272,6 +506,7 @@ class Network(unittest.TestCase):
         with patch.object(sys, 'argv', ['interop-broker.py', 'metadata', '--root', str(self.root)]), \
                 patch.dict(os.environ, GITHUB_OUTPUT=str(output)), patch.dict(broker['main'].__globals__,
                     find_controller=lambda **kwargs: dict(id=111),
+                    check_ci=lambda: self.fail('Duplicate controller checked endpoint liveness'),
                     Tailnet=lambda: self.fail('Duplicate controller obtained network authority')):
             self.assertEqual(broker['main'](), 0)
         self.assertEqual(output.read_text(), 'enabled=false\n')
@@ -348,28 +583,30 @@ class Network(unittest.TestCase):
         api = API()
         broker['cleanup'](api, dict(grant=own, devices=[dict(node_id='old', device_id='old')], keys={'linux': 'key1'}))
         self.assertEqual(api.policy['grants'], [foreign])
-        self.assertNotIn('new', api.deleted)
-        self.assertIn('key1', api.deleted)
+        self.assertEqual(api.deleted, ['key1'])
 
     def test_cleanup_never_deletes_a_reassigned_device_id(self):
         class API:
             def devices(api):
-                return [dict(id='old', nodeId='foreign')]
+                return [dict(id='old', nodeId=actual)]
             def change(api, transform):
                 transform(dict(acls=[], grants=[]))
             def delete(api, key):
                 self.fail('Foreign device was deleted')
             def delete_key(api, key):
                 pass
-        with self.assertRaisesRegex(network.NetworkError, 'identity changed'):
-            broker['cleanup'](API(), dict(grant=dict(src=['100.64.0.1'], dst=['100.64.0.1'], ip=list(PORTS)),
-                                         devices=[dict(node_id='own', device_id='old')], keys={}))
+        lease = dict(grant=dict(src=['100.64.0.1'], dst=['100.64.0.1'], ip=list(PORTS)),
+                     devices=[dict(node_id='own', device_id='old')], keys={})
+        for actual in ('foreign', None):
+            with self.subTest(actual=actual), self.assertRaisesRegex(network.NetworkError, 'identity changed'):
+                broker['cleanup'](API(), lease)
 
     def test_cleanup_attempts_all_owned_resources_after_policy_failure(self):
         calls = []
+        inventories = iter(([dict(id='1', nodeId='n1'), dict(id='2', nodeId='n2')], []))
         class API:
             def devices(api):
-                return []
+                return next(inventories)
             def change(api, transform):
                 raise network.NetworkError('Policy update failed')
             def delete(api, key):
@@ -430,6 +667,7 @@ class Network(unittest.TestCase):
                 patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
                 patch.object(ci, 'api', side_effect=[dict(run_attempt=2, status='in_progress'), jobs]), \
                 patch.dict(broker['main'].__globals__, check_ci=ci.check_ci,
+                           find_controller=lambda **kwargs: None,
                            Tailnet=lambda: self.fail('Failed cohort obtained network authority')):
             self.assertEqual(broker['main'](), 0)
         self.assertEqual(output.read_text(), 'enabled=false\n')
@@ -438,17 +676,19 @@ class Network(unittest.TestCase):
     def test_startup_wait_precedes_network_authority(self):
         authority = Mock(side_effect=AssertionError('Startup wait obtained network authority'))
         recipients = Mock(side_effect=network.NetworkError('Readiness timed out'))
+        check = Mock()
         with patch.object(sys, 'argv', ['interop-broker.py', 'broker', '--root', str(self.root)]), \
-                patch.dict(broker['main'].__globals__, Tailnet=authority, records=recipients), \
+                patch.dict(broker['main'].__globals__, Tailnet=authority, records=recipients, check_ci=check), \
                 patch('sys.stderr', new_callable=io.StringIO):
             self.assertEqual(broker['main'](), 1)
         recipients.assert_called_once_with('public', timeout=ci.STARTUP_TIMEOUT)
+        check.assert_not_called()
         authority.assert_not_called()
 
     def test_cancelled_startup_never_obtains_network_authority(self):
         authority = Mock(side_effect=AssertionError('Cancelled startup obtained network authority'))
         recipients = {role: dict(public_key=role) for role in ROLES}
-        check = Mock(side_effect=[None, ci.NotSelected('CI finished during startup')])
+        check = Mock(side_effect=ci.NotSelected('CI finished during startup'))
         with patch.object(sys, 'argv', ['interop-broker.py', 'broker', '--root', str(self.root)]), \
                 patch.dict(broker['main'].__globals__, Tailnet=authority, check_ci=check,
                            records=Mock(return_value=recipients)), \
@@ -460,7 +700,7 @@ class Network(unittest.TestCase):
         api = Mock()
         api.policy.return_value = ({}, {})
         api.create_key.return_value = ('key1', 'tskey-auth-fixture')
-        check = Mock(side_effect=[None, None, None, ci.NotSelected('CI finished')])
+        check = Mock(side_effect=[None, None, ci.NotSelected('CI finished')])
         recipients = {role: {'public_key': role} for role in ROLES}
         with patch.dict(broker['main'].__globals__, Tailnet=lambda: api, check_ci=check,
                         records=lambda *args, **kwargs: recipients, check_policy=lambda policy: None,
@@ -474,6 +714,21 @@ class Network(unittest.TestCase):
         self.assertFalse((self.root / 'enrolment.json').exists())
         self.assertEqual(json.loads((self.root / 'result.json').read_text()),
                          dict(self.state, passed=False, cleaned=True, roles=[]))
+
+    def test_cancelled_parent_after_admission_still_cleans(self):
+        broker['save'](self.root, 'lease', grant={}, devices=[], keys={}, nodes={})
+        api = Mock()
+        cleanup = Mock()
+        cancelled = Mock(side_effect=ci.NotSelected('CI was cancelled'))
+        with patch.object(sys, 'argv', ['interop-broker.py', 'finish', '--root', str(self.root)]), \
+                patch.dict(broker['main'].__globals__, Tailnet=lambda: api, cleanup=cleanup,
+                           check_ci=cancelled):
+            self.assertEqual(broker['main'](), 0)
+        cancelled.assert_not_called()
+        cleanup.assert_called_once()
+        self.assertIs(cleanup.call_args[0][0], api)
+        self.assertEqual(json.loads((self.root / 'result.json').read_text()),
+                         dict(self.state, passed=False, cleaned=True, roles=list(ROLES)))
 
     def test_delivered_enrolment_without_a_lease_requires_reconciliation(self):
         broker['save'](self.root, 'keys', keys={'linux': 'key1'}, pending=None)
@@ -545,6 +800,33 @@ class Network(unittest.TestCase):
         self.assertEqual(api.delete_key.call_count, 2)
         self.assertFalse((self.root / 'result.json').exists())
 
+    def test_verify_without_tailnet(self):
+        broker['save'](self.root, 'lease', nodes=self.nodes)
+        verify = Mock()
+        read = Mock(return_value=self.nodes)
+        check = Mock()
+        authority = Mock(side_effect=AssertionError('Read-only verification requested authority'))
+        with patch.object(sys, 'argv', ['interop-broker.py', 'verify', '--root', str(self.root)]), \
+                patch.dict(broker['main'].__globals__, records=read, verify_cases=verify, check_ci=check, Tailnet=authority):
+            self.assertEqual(broker['main'](), 0)
+        read.assert_called_once_with('result', timeout=1800)
+        verify.assert_called_once_with(self.nodes, self.state['source_sha'])
+        check.assert_not_called()
+        authority.assert_not_called()
+        self.assertTrue(json.loads((self.root / 'verified.json').read_text())['passed'])
+
+    def test_verify_rejects_an_untrusted_workflow(self):
+        broker['save'](self.root, 'lease', nodes=self.nodes)
+        read = Mock(side_effect=AssertionError('Untrusted workflow read transfer receipts'))
+        with patch.object(sys, 'argv', ['interop-broker.py', 'verify', '--root', str(self.root)]), \
+                patch.dict(os.environ, GITHUB_REF='refs/heads/other'), \
+                patch.dict(broker['main'].__globals__, records=read,
+                           Tailnet=lambda: self.fail('Untrusted workflow requested authority')), \
+                patch('sys.stderr', new_callable=io.StringIO) as errors:
+            self.assertEqual(broker['main'](), 1)
+        self.assertIn('Unexpected CI context', errors.getvalue())
+        self.assertFalse((self.root / 'verified.json').exists())
+
     def test_first_liveness_check_does_not_assume_runner_uptime(self):
         def downloading(*args, **kwargs):
             kwargs['progress']()
@@ -560,15 +842,30 @@ class Network(unittest.TestCase):
         def downloading(*args, **kwargs):
             kwargs['progress']()
             return {None: (self.state, b'{}')}
+        control = dict(control_run_id='456', control_attempt='1', control_sha='c' * 40)
         responses = [dict(run_attempt=2, status='in_progress'), dict(total_count=0, jobs=[]),
-                     dict(status='completed')]
+                     dict(controller_run(), status='completed')]
         with patch.object(ci, 'api', side_effect=responses), patch.object(time, 'monotonic', return_value=1), \
                 patch.object(ci, 'download_records', side_effect=downloading), \
                 self.assertRaisesRegex(ci.PeerUnavailable, 'controller has stopped'):
-            ci.records('enrolment', (None,), '456')
+            ci.records('enrolment', (None,), control)
         with patch.object(ci, 'api', side_effect=responses[:2]), patch.object(time, 'monotonic', return_value=1), \
                 patch.object(ci, 'download_records', side_effect=downloading):
-            self.assertEqual(ci.records('result', (None,), '456'), {None: self.state})
+            self.assertEqual(ci.records('result', (None,), control), {None: self.state})
+
+    def test_controller_pin_requires_live_attempt_and_revision(self):
+        def downloading(*args, **kwargs):
+            kwargs['progress']()
+            self.fail('Different controller reached artifact download')
+
+        control = dict(control_run_id='456', control_attempt='1', control_sha='c' * 40)
+        current = [dict(run_attempt=2, status='in_progress'), dict(total_count=0, jobs=[])]
+        for change in (dict(run_attempt=2), dict(head_sha='d' * 40), dict(head_branch='untrusted')):
+            with self.subTest(change=change), \
+                    patch.object(ci, 'api', side_effect=current + [dict(controller_run(), **change)]), \
+                    patch.object(ci, 'download_records', side_effect=downloading), \
+                    self.assertRaisesRegex(network.NetworkError, 'Controller'):
+                ci.records('topology', (None,), control)
 
     def test_recovery_handles_completed_and_unstarted_controllers(self):
         run = dict(id=456, run_attempt=1, path='.github/workflows/interoperability.yml', head_branch='master',
@@ -628,11 +925,12 @@ class Network(unittest.TestCase):
             self.assertNotIn('ACTIONS_ID_TOKEN_REQUEST_TOKEN', kwargs['env'])
             return subprocess.CompletedProcess(argv, 1)
         for name in ('interoperability-lease-attempt-1', 'interoperability-lease-1'):
+            artifacts = [dict(name=name, expired=False)]
             responses = [(json.dumps(run).encode(), {}),
                          (json.dumps({'total_count': 1, 'jobs': [dict(
                              name='Admission and cleanup', run_id=456, run_attempt=1,
                              status='completed', steps=[])]}).encode(), {}),
-                         (json.dumps(dict(total_count=1, artifacts=[dict(name=name, expired=False)])).encode(), {})]
+                         (json.dumps(dict(total_count=1, artifacts=artifacts)).encode(), {})]
             download = Mock(return_value={None: (lease, raw)})
             with self.subTest(name=name), patch.dict(os.environ, env), \
                     patch.object(network, 'fetch', side_effect=responses), \
@@ -641,7 +939,40 @@ class Network(unittest.TestCase):
                     patch.object(subprocess, 'run', side_effect=verified):
                 with self.assertRaisesRegex(network.NetworkError, 'attested'):
                     broker['recover'](self.root)
-            download.assert_called_once_with('456', {name: None}, timeout=60)
+            download.assert_called_once_with('456', {name: None}, timeout=60, initial_listing=artifacts)
+
+    def test_recovery_does_not_wait_for_a_lease_that_was_not_published(self):
+        run = dict(controller_run(), status='completed', conclusion='failure')
+        upload = dict(name='Upload admission lease', status='completed', conclusion='skipped')
+        job = dict(name='Admission and cleanup', run_id=456, run_attempt=1, status='completed', steps=[upload])
+        responses = [(json.dumps(run).encode(), {}),
+                     (json.dumps(dict(total_count=1, jobs=[job])).encode(), {})]
+        with patch.dict(os.environ, INTEROP_RECOVER_RUN='456', INTEROP_RECOVER_ATTEMPT='1'), \
+                patch.object(network, 'fetch', side_effect=responses) as fetch, \
+                patch.dict(broker['recover'].__globals__,
+                           download_records=lambda *args, **kwargs: self.fail('Recovery waited for a skipped upload'),
+                           Tailnet=lambda: self.fail('Unresolved recovery obtained network authority')):
+            with self.assertRaisesRegex(network.NetworkError, 'enrolment cleanup is unresolved'):
+                broker['recover'](self.root)
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_blocked_endpoint_reports_block_without_a_transfer_failure(self):
+        output = self.root / 'output'
+        with patch.object(sys, 'argv', ['interop-host.py', 'outcome', 'linux', '--root', str(self.root)]), \
+                patch.dict(os.environ, GITHUB_OUTPUT=str(output), INTEROP_BLOCKED='true'):
+            self.assertEqual(host['main'](), 0)
+        self.assertEqual(output.read_text(), 'blocked=true\n')
+
+    def test_interop_result_rejects_blocked_or_incomplete_endpoints(self):
+        jobs = {role: dict(result='success', outputs=dict(blocked='false')) for role in ROLES}
+        host['check_endpoint_jobs'](jobs)
+        for result, error in (
+            (dict(result='success', outputs=dict(blocked='true')), 'Blocked endpoints: linux'),
+            (dict(result='failure', outputs=dict(blocked='true')), 'Failed or incomplete endpoint jobs: linux'),
+            (dict(result='success', outputs={}), 'Failed or incomplete endpoint jobs: linux'),
+        ):
+            with self.subTest(result=result), self.assertRaisesRegex(network.NetworkError, error):
+                host['check_endpoint_jobs']({**jobs, 'linux': result})
 
     def test_cancelled_or_superseded_ci_aborts_rendezvous(self):
         for current in (dict(run_attempt=3), dict(run_attempt=2, conclusion='cancelled'),
@@ -717,6 +1048,12 @@ class Network(unittest.TestCase):
         duplicate = json.dumps(dict(artifacts=[item, dict(item, id=2)], total_count=2)).encode()
         with patch.object(network, 'fetch', return_value=(duplicate, {})), self.assertRaisesRegex(network.NetworkError, 'Duplicate'):
             network.download_records('123', {'ready': 'linux'})
+        oversized = io.BytesIO()
+        with zipfile.ZipFile(oversized, 'w') as archive:
+            archive.writestr('ready.json', b'x' * (network.MAX_RECORD_BYTES + 1))
+        with patch.object(network, 'fetch', side_effect=[(listing, {}), (oversized.getvalue(), {})]), \
+                self.assertRaisesRegex(network.NetworkError, 'Invalid rendezvous artifact'):
+            network.download_records('123', {'ready': 'linux'})
 
     def test_artifact_listing_retries_connection_failures(self):
         record = dict(self.state, role='linux')
@@ -732,6 +1069,36 @@ class Network(unittest.TestCase):
         self.assertEqual(value['linux'][0], record)
         sleep.assert_called_once_with(5)
 
+    def test_archive_retry_keeps_successful_downloads(self):
+        def archive(artifact_id):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, 'w') as archive:
+                archive.writestr('record.json', json.dumps(dict(artifact_id=artifact_id)))
+            return buffer.getvalue(), {}
+
+        for replacement in (False, True):
+            listings, downloads = [], []
+
+            def fetch(url, *args, **kwargs):
+                if '/runs/123/artifacts?' in url:
+                    first = 3 if listings and replacement else 1
+                    listings.append(first)
+                    entries = [dict(id=first, name='one', expired=False), dict(id=2, name='two', expired=False)]
+                    return json.dumps(dict(artifacts=entries, total_count=2)).encode(), {}
+                artifact_id = int(url.split('/')[-2])
+                downloads.append(artifact_id)
+                if artifact_id == 2 and downloads.count(2) == 1:
+                    raise network.NetworkError('Archive not ready', 404)
+                return archive(artifact_id)
+
+            with self.subTest(replacement=replacement), patch.object(network, 'fetch', side_effect=fetch), \
+                    patch.object(time, 'sleep'):
+                result = network.download_records('123', {'one': 'linux', 'two': 'freebsd'})
+                self.assertEqual(listings, [1, 3] if replacement else [1, 1])
+                self.assertEqual(downloads, [1, 2, 3, 2] if replacement else [1, 2, 2])
+                self.assertEqual(result['linux'][0]['artifact_id'], 3 if replacement else 1)
+                self.assertEqual(result['freebsd'][0]['artifact_id'], 2)
+
     def test_redacted_http_errors(self):
         class Opener:
             def open(self, *args, **kwargs):
@@ -745,6 +1112,26 @@ class Network(unittest.TestCase):
         with patch.object(network.urllib.request, 'build_opener', return_value=Opener()):
             with self.assertRaisesRegex(network.NetworkError, 'Worker acl access probe: HTTP 403'):
                 network.fetch('https://example.test', 'fixture-bearer', operation='Worker acl access probe')
+
+    def test_github_rate_limit_diagnostics(self):
+        github = 'https://api.github.com/example'
+        cases = (
+            (github, 403, {}, ''),
+            (github, 403, {'X-RateLimit-Remaining': '0'}, ' (GitHub API rate limit exhausted)'),
+            (github, 403, {'Retry-After': '60'}, ' (GitHub API throttled the request)'),
+            (github, 429, {}, ' (GitHub API throttled the request)'),
+            ('https://example.test', 403, {'X-RateLimit-Remaining': '0'}, ''),
+        )
+        for url, code, headers, hint in cases:
+            error = urllib.error.HTTPError(url, code, 'private detail', headers, io.BytesIO(b'private body'))
+            opener = Mock()
+            opener.open.side_effect = error
+            with self.subTest(url=url, code=code, headers=headers), \
+                    patch.object(network.urllib.request, 'build_opener', return_value=opener):
+                with self.assertRaises(network.NetworkError) as caught:
+                    network.fetch(url, 'fixture-bearer', operation='Read CI identity')
+                self.assertEqual(str(caught.exception), f'Read CI identity: HTTP {code}' + hint)
+                self.assertFalse(caught.exception.retryable)
 
     def test_connection_errors_are_retryable(self):
         class Opener:
@@ -820,7 +1207,8 @@ class Startup(unittest.TestCase):
         self.starts = [0, 0, 0, 1200, 1500, 1900, 2050]
         self.ready_at = 2200
         self.current = dict(run_attempt=2, status='in_progress')
-        self.controller = dict(status='in_progress')
+        self.controller = controller_run()
+        self.control = dict(control_run_id='456', control_attempt='1', control_sha='c' * 40)
         self.record = self.state
         self.mutate_jobs = lambda jobs: jobs
         self.transient = False
@@ -865,7 +1253,7 @@ class Startup(unittest.TestCase):
                 patch.dict(os.environ, GH_TOKEN='fixture'), \
                 patch.object(time, 'monotonic', side_effect=lambda: self.now), \
                 patch.object(time, 'sleep', side_effect=sleep):
-            return ci.records(kind, roles, '456' if kind == 'enrolment' else None, ci.STARTUP_TIMEOUT)
+            return ci.records(kind, roles, self.control if kind == 'enrolment' else None, ci.STARTUP_TIMEOUT)
 
     def test_late_job_starts_renew_both_startup_waits(self):
         for kind in ('public', 'enrolment'):
@@ -913,10 +1301,10 @@ class Startup(unittest.TestCase):
             self.wait('public')
 
     def test_startup_preserves_liveness_checks(self):
-        variants = [(dict(run_attempt=3), dict(status='in_progress'), None, ci.NotSelected),
-                    (dict(run_attempt=2, status='completed'), dict(status='in_progress'), None, ci.NotSelected),
-                    (dict(run_attempt=2, conclusion='cancelled'), dict(status='in_progress'), None, ci.NotSelected),
-                    (self.current, dict(status='completed'), None, ci.PeerUnavailable),
+        variants = [(dict(run_attempt=3), self.controller, None, ci.NotSelected),
+                    (dict(run_attempt=2, status='completed'), self.controller, None, ci.NotSelected),
+                    (dict(run_attempt=2, conclusion='cancelled'), self.controller, None, ci.NotSelected),
+                    (self.current, dict(self.controller, status='completed'), None, ci.PeerUnavailable),
                     (self.current, self.controller, 'failure', ci.PeerUnavailable)]
         for current, controller, conclusion, error in variants:
             with self.subTest(current=current, controller=controller, conclusion=conclusion):

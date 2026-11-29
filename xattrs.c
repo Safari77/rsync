@@ -28,6 +28,7 @@
 
 extern int dry_run;
 extern int am_root;
+extern struct chmod_mode_struct *dest_chmod_modes;
 extern int am_sender;
 extern int am_generator;
 extern int read_only;
@@ -38,6 +39,8 @@ extern int preserve_devices;
 extern int preserve_specials;
 extern int checksum_seed;
 extern int saw_xattr_filter;
+extern char *backup_dir;
+extern char backup_dir_buf[MAXPATHLEN];
 
 extern struct name_num_item *xattr_sum_nni;
 extern int xattr_sum_len;
@@ -240,13 +243,13 @@ static char *get_xattr_data(const char *fname, int fd, const char *name, size_t 
 	return ptr;
 }
 
-static int rsync_xal_get(const char *fname, int fd, item_list *xalp)
+static int rsync_xal_get(const char *fname, int fd, item_list *xalp, BOOL local_backup)
 {
 	ssize_t list_len, name_len;
 	size_t datum_len, name_offset;
 	char *name, *ptr;
 #ifdef HAVE_LINUX_XATTRS
-	int user_only = am_sender ? 0 : !am_root;
+	int user_only = !am_sender && (local_backup ? am_root <= 0 : !am_root);
 #endif
 	rsync_xa *rxa;
 	int count;
@@ -283,7 +286,7 @@ static int rsync_xal_get(const char *fname, int fd, item_list *xalp)
 		if (!(ptr = get_xattr_data(fname, fd, name, &datum_len, 0)))
 			return -1;
 
-		if (datum_len > MAX_FULL_DATUM) {
+		if (!local_backup && datum_len > MAX_FULL_DATUM) {
 			/* For large datums, we store a flag and a checksum. */
 			name_offset = 1 + MAX_XATTR_DIGEST_LEN;
 			sum_init(xattr_sum_nni, checksum_seed);
@@ -344,7 +347,7 @@ int get_xattr(const char *fname, int fd, stat_x *sxp)
 	} else if (IS_MISSING_FILE(sxp->st))
 		return 0;
 
-	if (rsync_xal_get(fname, fd, sxp->xattr) < 0) {
+	if (rsync_xal_get(fname, fd, sxp->xattr, False) < 0) {
 		free_xattr(sxp);
 		return -1;
 	}
@@ -988,7 +991,8 @@ void uncache_tmp_xattrs(void)
 /* Apply the wanted xattr set to fname.  When fd >= 0, the list/set/remove ops
  * that target fname go through that held fd (sys_f*xattr) so a parent-symlink
  * race can't redirect them; the abbreviated-value compare still reads the basis
- * via the fnamecmp path.  fd < 0 keeps the path-based behavior. */
+ * via the fnamecmp path.  fd < 0 keeps the path-based behavior.  A NULL sxp
+ * means the caller handles timestamps separately. */
 static int rsync_xal_set(const char *fname, item_list *xalp,
 			 const char *fnamecmp, stat_x *sxp, int fd)
 {
@@ -1001,6 +1005,8 @@ static int rsync_xal_set(const char *fname, item_list *xalp,
 #endif
 	size_t name_len;
 	int ret = 0;
+	int basis_fd = -1;
+	BOOL path_only_basis = False;
 
 	/* This puts the current name list into the "namebuf" buffer. */
 	if ((list_len = get_xattr_names(fname, fd)) < 0)
@@ -1010,9 +1016,29 @@ static int rsync_xal_set(const char *fname, item_list *xalp,
 		name = rxas[i].name;
 
 		if (XATTR_ABBREV(rxas[i])) {
+			if (!fnamecmp) {
+				errno = EINVAL;
+				return -1;
+			}
+			if (backup_dir && fnamecmp == backup_dir_buf && basis_fd < 0 && !path_only_basis) {
+				if (symlink_optout_allowed() && backup_basis_path_fallback(fnamecmp, 0))
+					path_only_basis = True;
+				else
+					basis_fd = open_backup_basis(fnamecmp);
+				if (!path_only_basis && basis_fd < 0) {
+					int open_error = errno;
+					if (backup_basis_path_fallback(fnamecmp, open_error))
+						path_only_basis = True;
+					else {
+						rsyserr(FERROR_XFER, errno, "cannot open backup basis %s",
+							full_fname(fnamecmp));
+						return -1;
+					}
+				}
+			}
 			/* See if the fnamecmp version is identical. */
 			len = name_len = rxas[i].name_len;
-			if ((ptr = get_xattr_data(fnamecmp, -1, name, &len, 1)) == NULL) {
+			if ((ptr = get_xattr_data(fnamecmp, basis_fd, name, &len, 1)) == NULL) {
 			  still_abbrev:
 				if (am_generator)
 					continue;
@@ -1042,7 +1068,7 @@ static int rsync_xal_set(const char *fname, item_list *xalp,
 					"rsync_xal_set: %ssetxattr(%s,\"%s\") failed",
 					fd >= 0 ? "f" : "l", full_fname(fname), name);
 				ret = -1;
-			} else /* make sure caller sets mtime */
+			} else if (sxp) /* make sure caller sets mtime */
 				sxp->st.st_mtime = (time_t)-1;
 
 			if (am_generator) { /* generator items stay abbreviated */
@@ -1064,7 +1090,7 @@ static int rsync_xal_set(const char *fname, item_list *xalp,
 				"rsync_xal_set: %ssetxattr(%s,\"%s\") failed",
 				fd >= 0 ? "f" : "l", full_fname(fname), name);
 			ret = -1;
-		} else /* make sure caller sets mtime */
+		} else if (sxp) /* make sure caller sets mtime */
 			sxp->st.st_mtime = (time_t)-1;
 	}
 
@@ -1099,11 +1125,29 @@ static int rsync_xal_set(const char *fname, item_list *xalp,
 					"rsync_xal_set: %sremovexattr(%s,\"%s\") failed",
 					fd >= 0 ? "f" : "l", full_fname(fname), name);
 				ret = -1;
-			} else /* make sure caller sets mtime */
+			} else if (sxp) /* make sure caller sets mtime */
 				sxp->st.st_mtime = (time_t)-1;
 		}
 	}
 
+	if (basis_fd >= 0)
+		close(basis_fd);
+	return ret;
+}
+
+/* A reused backup directory needs the selected set, not an additive copy.
+ * Keep full values and finish reading before changing the backup. */
+int reconcile_backup_xattrs(const char *source, int source_fd, const char *dest, int dest_fd)
+{
+	item_list attrs = EMPTY_ITEM_LIST;
+	int ret = rsync_xal_get(source, source_fd, &attrs, True);
+	int save_errno;
+
+	if (ret == 0)
+		ret = rsync_xal_set(dest, &attrs, NULL, NULL, dest_fd);
+	save_errno = errno;
+	rsync_xal_free(&attrs);
+	errno = save_errno;
 	return ret;
 }
 
@@ -1271,11 +1315,14 @@ int get_stat_xattr(const char *fname, int fd, STRUCT_STAT *fst, STRUCT_STAT *xst
  * permission reset and the xattr write/remove go through it so a parent-symlink
  * race can't redirect them.  fd < 0 keeps the path-based behavior (symlinks,
  * devices/specials, non-hardened receivers, platforms without the f-variants). */
+/* Return 1 if the stat xattr changed, 0 if unchanged or -1 on error. */
 int set_stat_xattr(const char *fname, struct file_struct *file, mode_t new_mode, int fd)
 {
 	STRUCT_STAT fst, xst;
 	dev_t rdev;
 	mode_t mode, fmode;
+	BOOL override_mode;
+	int changed = 0;
 
 	if (dry_run)
 		return 0;
@@ -1304,6 +1351,7 @@ int set_stat_xattr(const char *fname, struct file_struct *file, mode_t new_mode,
 
 	fst.st_mode &= (_S_IFMT | CHMOD_BITS);
 	fmode = new_mode & (_S_IFMT | CHMOD_BITS);
+	override_mode = dest_chmod_modes && (S_ISREG(fmode) || S_ISDIR(fmode));
 
 	if (IS_DEVICE(fmode)) {
 		uint32 *devp = F_RDEV_P(file);
@@ -1312,9 +1360,19 @@ int set_stat_xattr(const char *fname, struct file_struct *file, mode_t new_mode,
 		rdev = 0;
 
 	/* Dump the special permissions and enable full owner access. */
-	mode = (fst.st_mode & _S_IFMT) | (fmode & ACCESSPERMS)
+	mode = (fst.st_mode & _S_IFMT)
+	     | ((override_mode ? tweak_mode(fmode, dest_chmod_modes) : fmode) & ACCESSPERMS)
 	     | (S_ISDIR(fst.st_mode) ? 0700 : 0600);
-	if (fst.st_mode != mode) {
+	if (override_mode) {
+		if (fd < 0 || (fmode & _S_IFMT) != (fst.st_mode & _S_IFMT)) {
+			rsyserr(FERROR_XFER, EINVAL, "cannot set backup mode on %s", full_fname(fname));
+			return -1;
+		}
+		if (S_ISREG(fst.st_mode) && fst.st_nlink != 1) {
+			rsyserr(FERROR_XFER, EMLINK, "cannot set backup mode on a shared file %s", full_fname(fname));
+			return -1;
+		}
+	} else if (fst.st_mode != mode) {
 		if (fd >= 0)
 			fchmod(fd, mode);
 		else
@@ -1323,25 +1381,25 @@ int set_stat_xattr(const char *fname, struct file_struct *file, mode_t new_mode,
 	if (!IS_DEVICE(fst.st_mode))
 		fst.st_rdev = 0; /* just in case */
 
-	if (mode == fmode && fst.st_rdev == rdev
+	/* Keep the virtual mode until a pending physical mode change succeeds. */
+	if (mode == fmode && (!override_mode || fst.st_mode == mode) && fst.st_rdev == rdev
 	 && fst.st_uid == F_OWNER(file) && fst.st_gid == F_GROUP(file)) {
-		/* xst.st_mode will be 0 if there's no current stat xattr */
-		if (xst.st_mode && (fd >= 0 ? sys_fremovexattr(fd, XSTAT_ATTR)
-					    : sys_lremovexattr(fname, XSTAT_ATTR)) < 0) {
+		if (!xst.st_mode)
+			return 0;
+		if ((fd >= 0 ? sys_fremovexattr(fd, XSTAT_ATTR)
+			     : sys_lremovexattr(fname, XSTAT_ATTR)) < 0) {
 			rsyserr(FERROR_XFER, errno,
 				"delete of stat xattr failed for %s",
 				full_fname(fname));
 			return -1;
 		}
-		return 0;
-	}
-
-	if (xst.st_mode != fmode || xst.st_rdev != rdev
+		changed = 1;
+	} else if (xst.st_mode != fmode || xst.st_rdev != rdev
 	 || xst.st_uid != F_OWNER(file) || xst.st_gid != F_GROUP(file)) {
 		char buf[256];
 		int len = snprintf(buf, sizeof buf, "%o %u,%u %u:%u",
 			to_wire_mode(fmode),
-			(int)major(rdev), (int)minor(rdev),
+			(unsigned int)major(rdev), (unsigned int)minor(rdev),
 			F_OWNER(file), F_GROUP(file));
 		if ((fd >= 0 ? sys_fsetxattr(fd, XSTAT_ATTR, buf, len)
 			     : sys_lsetxattr(fname, XSTAT_ATTR, buf, len)) < 0) {
@@ -1352,9 +1410,14 @@ int set_stat_xattr(const char *fname, struct file_struct *file, mode_t new_mode,
 				XSTAT_ATTR, full_fname(fname));
 			return -1;
 		}
+		changed = 1;
 	}
 
-	return 0;
+	if (override_mode && fst.st_mode != mode && fchmod(fd, mode) < 0) {
+		rsyserr(FERROR_XFER, errno, "cannot set backup mode on %s", full_fname(fname));
+		return -1;
+	}
+	return changed;
 }
 
 int x_stat(const char *fname, STRUCT_STAT *fst, STRUCT_STAT *xst)

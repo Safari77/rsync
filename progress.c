@@ -23,6 +23,7 @@
 #include "rsync.h"
 #include "inums.h"
 
+extern int am_sender;
 extern int am_server;
 extern int flist_eof;
 extern int quiet;
@@ -31,6 +32,7 @@ extern int need_unsorted_flist;
 extern int output_needs_newline;
 extern int stdout_format_has_i;
 extern struct stats stats;
+extern int inc_recurse;
 extern struct file_list *cur_flist;
 
 BOOL want_progress_now = False;
@@ -52,6 +54,7 @@ static struct progress_history ph_start;
 static struct progress_history ph_list[PROGRESS_HISTORY_SECS];
 static int newest_hpos, oldest_hpos;
 static int current_file_index;
+static int checked_count;
 
 static unsigned long msdiff(struct timeval *t1, struct timeval *t2)
 {
@@ -66,22 +69,25 @@ static unsigned long msdiff(struct timeval *t1, struct timeval *t2)
  * @param is_last True if this is the last time progress will be
  * printed for this file, so we should output a newline.  (Not
  * necessarily the same as all bytes being received.)
+ * @param transfer_done True only for the final whole-transfer summary.
  **/
-static void rprint_progress(OFF_T ofs, OFF_T size, struct timeval *now, int is_last)
+static void rprint_progress(OFF_T ofs, double size, struct timeval *now,
+			    int is_last, int transfer_done)
 {
 	char rembuf[64], eol[128];
 	const char *rate_str;
 	unsigned long diff;
 	double rate, remain;
 	int pct, rate_human_level;
+	BOOL overall = INFO_GTE(PROGRESS, 2);
 
 	if (is_last) {
 		int len = snprintf(eol, sizeof eol,
 			" (xfr#%d, %s-chk=%d/%d)\n",
-			stats.xferred_files, flist_eof ? "to" : "ir",
-			stats.num_files - current_file_index - 1,
+			stats.xferred_files, transfer_done || flist_eof ? "to" : "ir",
+			transfer_done ? 0 : stats.num_files - current_file_index - 1,
 			stats.num_files);
-		if (INFO_GTE(PROGRESS, 2)) {
+		if (overall) {
 			static int last_len = 0;
 			/* Drop \n and pad with spaces if line got shorter. */
 			if (last_len < --len)
@@ -89,22 +95,23 @@ static void rprint_progress(OFF_T ofs, OFF_T size, struct timeval *now, int is_l
 			eol[last_len] = '\0';
 			while (last_len > len)
 				eol[--last_len] = ' ';
-			is_last = 0;
 		}
 		/* Compute stats based on the starting info. */
 		if (!ph_start.time.tv_sec || !(diff = msdiff(&ph_start.time, now)))
 			diff = 1;
 		rate = (double) (ofs - ph_start.ofs) * 1000.0 / diff;
-		/* Switch to total time taken for our last update. */
-		remain = (double) diff / 1000.0;
 	} else {
 		strlcpy(eol, "  ", sizeof eol);
 		/* Compute stats based on recent progress. */
 		if (!(diff = msdiff(&ph_list[oldest_hpos].time, now)))
 			diff = 1;
 		rate = (double) (ofs - ph_list[oldest_hpos].ofs) * 1000.0 / diff;
-		remain = rate ? (double) (size - ofs) / rate : 0.0;
 	}
+
+	if (transfer_done || (is_last && !overall))
+		remain = (double) diff / 1000.0;
+	else
+		remain = rate ? (double) (size - ofs) / rate : 0.0;
 
 	if (remain < 0 || remain > 9999.0 * 3600.0)
 		strlcpy(rembuf, "  ??:??:??", sizeof rembuf);
@@ -116,7 +123,15 @@ static void rprint_progress(OFF_T ofs, OFF_T size, struct timeval *now, int is_l
 	}
 
 	output_needs_newline = 0;
-	pct = ofs == size ? 100 : (int) (100.0 * ofs / size);
+	/* A file can grow after listing, even from an advertised size of zero. */
+	if (ofs == size)
+		pct = 100;
+	else if (size <= 0 || ofs < 0)
+		pct = 0;
+	else {
+		double percent = 100.0 * ofs / size;
+		pct = percent >= INT_MAX ? INT_MAX : (int)percent;
+	}
 	/* Keep progress rates scaled while byte counts retain the level-1 default. */
 	rate_human_level = human_readable == 1 ? 2 : human_readable;
 	rate_str = rate >= (double)INT64_MAX ? ">MAX "
@@ -124,7 +139,7 @@ static void rprint_progress(OFF_T ofs, OFF_T size, struct timeval *now, int is_l
 	rput_progress();
 	rprintf(FCLIENT, "%15sB %3d%% %7sB/s %s%s", human_num(ofs), pct,
 		rate_str, rembuf, eol);
-	if (!is_last && !quiet) {
+	if ((!is_last || overall) && !quiet) {
 		output_needs_newline = 1;
 		rflush(FCLIENT);
 	}
@@ -140,14 +155,52 @@ void progress_init(void)
 	}
 }
 
+/* The size that an entry has in the transfer, as counted by stats.total_size. */
+static int64 entry_size(const struct file_struct *fp)
+{
+	if (!F_IS_ACTIVE(fp) || !(S_ISREG(fp->mode) || S_ISLNK(fp->mode)))
+		return 0;
+	return F_LENGTH(fp);
+}
+
+/* Count only the unchecked tail plus the work actually requested. Defer
+ * walking the list until there is an overall progress row to print. */
+static double overall_size(void)
+{
+	static int next_unchecked = -1;
+	static int64 unchecked_size;
+	int j;
+
+	/* Filename conversion can change the receiver's sort order. */
+	if (inc_recurse || (am_sender && need_unsorted_flist))
+		return stats.total_size;
+	if (!cur_flist || checked_count >= cur_flist->used)
+		return stats.total_transferred_size;
+
+	if (next_unchecked < 0) {
+		for (j = checked_count; j < cur_flist->used; j++)
+			unchecked_size += entry_size(cur_flist->sorted[j]);
+		next_unchecked = checked_count;
+	}
+	while (next_unchecked < checked_count)
+		unchecked_size -= entry_size(cur_flist->sorted[next_unchecked++]);
+	return (double)stats.total_transferred_size + unchecked_size;
+}
+
 void set_current_file_index(struct file_struct *file, int ndx)
 {
+	int checked;
+
 	if (!file)
 		current_file_index = cur_flist->used + cur_flist->ndx_start - 1;
 	else if (need_unsorted_flist)
 		current_file_index = flist_find(cur_flist, file) + cur_flist->ndx_start;
 	else
 		current_file_index = ndx;
+	/* A redo can revisit an earlier entry without making it unchecked. */
+	checked = current_file_index - cur_flist->ndx_start + 1;
+	if (!inc_recurse && checked > checked_count)
+		checked_count = checked;
 	current_file_index -= cur_flist->flist_num;
 }
 
@@ -167,17 +220,29 @@ void end_progress(OFF_T size)
 		gettimeofday(&now, NULL);
 		if (INFO_GTE(PROGRESS, 2) || want_progress_now) {
 			rprint_progress(stats.total_transferred_size,
-					stats.total_size, &now, True);
+					overall_size(), &now, True, False);
 		} else {
-			rprint_progress(size, size, &now, True);
+			rprint_progress(size, size, &now, True, False);
 			memset(&ph_start, 0, sizeof ph_start);
 		}
 	}
 }
 
+void finish_progress(void)
+{
+	struct timeval now;
+
+	if (am_server || !INFO_GTE(PROGRESS, 2))
+		return;
+
+	gettimeofday(&now, NULL);
+	rprint_progress(stats.total_transferred_size, overall_size(), &now, True, True);
+}
+
 void show_progress(OFF_T ofs, OFF_T size)
 {
 	struct timeval now;
+	double estimate = size;
 #if defined HAVE_GETPGRP && defined HAVE_TCGETPGRP
 	static pid_t pgrp = -1;
 	pid_t tc_pgrp;
@@ -195,7 +260,7 @@ void show_progress(OFF_T ofs, OFF_T size)
 
 	if (INFO_GTE(PROGRESS, 2)) {
 		ofs = stats.total_transferred_size - size + ofs;
-		size = stats.total_size;
+		estimate = overall_size();
 	}
 
 	if (!ph_start.time.tv_sec) {
@@ -233,5 +298,5 @@ void show_progress(OFF_T ofs, OFF_T size)
 		return;
 #endif
 
-	rprint_progress(ofs, size, &now, False);
+	rprint_progress(ofs, estimate, &now, False, False);
 }

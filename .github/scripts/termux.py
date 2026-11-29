@@ -17,6 +17,16 @@ VERSION = '0.118.3'
 APK_SHA256 = '3550e61f4d9eb49b712fd1bd9519dc37085a4d8eb597c57a340f0a64859b7144'
 PREFIX = '/data/data/com.termux/files/usr'
 HOME = '/data/data/com.termux/files/home'
+INSTALLER_LOG = re.compile(r'([A-Z])/Termux:TermuxInstaller\(\s*\d+\): (.*)')
+MISSING_STAGED_FILE = re.compile(r'java\.io\.FileNotFoundException: '
+                                + re.escape(PREFIX + '-staging/') + r'(.+): open failed: ENOENT\b')
+
+
+class BootstrapFailure(ValueError):
+    def __init__(self, log, retryable_overlap):
+        super().__init__('Termux bootstrap failed')
+        self.log = log
+        self.retryable_overlap = retryable_overlap
 
 
 def download_apk(path):
@@ -43,6 +53,40 @@ def check_identity(uid, context, expected_uid):
         raise ValueError('Termux command did not use the application SELinux domain')
 
 
+def staging_disappeared(message):
+    # The installer can lose an executable between creating and chmodding it.
+    if re.search(r'\bchmod failed: ENOENT\b', message):
+        return True
+    match = MISSING_STAGED_FILE.match(message)
+    return match is not None and '..' not in PurePosixPath(match[1]).parts
+
+
+def bootstrap_outcome(log):
+    active = 0
+    overlap = failed_overlap = missing_staging = False
+    outcome = None
+    for line in log.splitlines():
+        record = INSTALLER_LOG.fullmatch(line)
+        if not record:
+            continue
+        level, message = record.groups()
+        if level == 'I' and message == 'Installing Termux bootstrap packages.':
+            overlap = active > 0
+            active += 1
+            outcome = None
+        elif level == 'I' and message == 'Bootstrap packages installed successfully.':
+            active = max(0, active - 1)
+            outcome = None if active else 'ready'
+        elif level == 'E' and message.startswith('Bootstrap Error:'):
+            failed_overlap = overlap and active > 0
+            active = max(0, active - 1)
+            outcome = 'failed'
+            missing_staging = staging_disappeared(message.partition(':')[2].lstrip())
+        elif level == 'E' and outcome == 'failed':
+            missing_staging |= staging_disappeared(message)
+    return outcome, outcome == 'failed' and failed_overlap and missing_staging
+
+
 def wait_for_bootstrap(adb, timeout=180):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -50,10 +94,11 @@ def wait_for_bootstrap(adb, timeout=180):
         if re.fullmatch(r'\d+', pid):
             log = adb('logcat', '-d', '--pid=' + pid, '-v', 'brief', '-t', '1000',
                       capture_output=True, encoding='utf-8', errors='replace').stdout
-            if 'Bootstrap Error:' in log:
-                raise ValueError('Termux bootstrap failed')
-            if 'Bootstrap packages installed successfully.' in log:
+            outcome, retryable_overlap = bootstrap_outcome(log)
+            if outcome == 'ready':
                 return
+            if outcome == 'failed':
+                raise BootstrapFailure(log, retryable_overlap)
         time.sleep(1)
     raise TimeoutError('Termux bootstrap did not finish')
 
@@ -142,10 +187,26 @@ def check_transfer(adb, binary, output, device):
             adb('install', str(apk), timeout=120, capture_output=True)
         def run_as(*args, **kwargs):
             return shell('run-as', PACKAGE, *args, **kwargs)
-        run_as('mkdir', '-p', 'files/home/.termux')
-        run_as('sh', '-c', 'cat >files/home/.termux/termux.properties', input='allow-external-apps=true\n', capture_output=True)
-        shell('am', 'start', '-n', PACKAGE + '/.app.TermuxActivity', capture_output=True)
-        wait_for_bootstrap(adb)
+        def launch_app():
+            run_as('mkdir', '-p', 'files/home/.termux')
+            run_as('sh', '-c', 'cat >files/home/.termux/termux.properties',
+                   input='allow-external-apps=true\n', capture_output=True)
+            shell('am', 'start', '-n', PACKAGE + '/.app.TermuxActivity', capture_output=True)
+        launch_app()
+        bootstrap_attempts = 1
+        try:
+            wait_for_bootstrap(adb)
+        except BootstrapFailure as error:
+            if not error.retryable_overlap:
+                raise
+            (output / 'bootstrap-first-attempt.log').write_text(error.log)
+            shell('am', 'force-stop', PACKAGE, capture_output=True)
+            cleared = shell('pm', 'clear', PACKAGE, capture_output=True)
+            if cleared.stdout.strip() != 'Success':
+                raise ValueError('Termux data reset failed') from error
+            launch_app()
+            wait_for_bootstrap(adb)
+            bootstrap_attempts = 2
         run_as('test', '-x', 'files/usr/bin/am', capture_output=True)
         root = run_as('mktemp', '-d', HOME + '/rsync-ci.XXXXXXXX', capture_output=True).stdout.strip()
         session = Termux(adb, root)
@@ -181,7 +242,8 @@ def check_transfer(adb, binary, output, device):
         shell('test', '-d', '/data/system', capture_output=True)
         session.command('test', '!', '-r', '/data/system')
         receipt = dict(device=device, app=dict(package=PACKAGE, version=VERSION, apk_sha256=APK_SHA256,
-                                              uid=uid, selinux_context=context), binary_sha256=digest,
+                                              uid=uid, selinux_context=context,
+                                              bootstrap_attempts=bootstrap_attempts), binary_sha256=digest,
                        source=run('git', 'rev-parse', 'HEAD', capture_output=True).stdout.strip())
     except (OSError, ValueError, subprocess.SubprocessError):
         if owned:

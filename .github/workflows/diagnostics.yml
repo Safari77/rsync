@@ -15,7 +15,10 @@ on:
       coverage:
         required: true
         type: boolean
-      clang_21:
+      static_analysis:
+        required: true
+        type: boolean
+      versions:
         required: true
         type: boolean
     outputs:
@@ -65,19 +68,7 @@ jobs:
               compile(path.read_bytes(), str(path), 'exec')
           PY
       - name: Check helpers
-        run: |
-          python3 -B -S .github/scripts/test-android.py
-          python3 -B -S .github/scripts/test-termux.py
-          python3 -B -S .github/scripts/test-storage.py
-          python3 -B -S .github/scripts/test-interop-metadata.py
-          python3 -B -S .github/scripts/test-changes.py
-          python3 -B -S .github/scripts/test-results.py
-          python3 -B -S .github/scripts/test-guest.py
-          python3 -B -S .github/scripts/test-diagnostics.py
-          python3 -B -S .github/scripts/test-archive.py
-          python3 -B -S .github/scripts/test-interop-policy.py
-          python3 -B -S .github/scripts/test-interop.py
-          python3 -B -S .github/scripts/test-transfers.py
+        run: python3 -B -S .github/scripts/diagnostics.py check-helpers
       - name: Tests
         id: test
         run: python3 -B -S testsuite/tools/check.py . ./rsync pipe,root,self-peer,linux,non-asan,no-userns test-results/python37 metadata profile process mutation cli-transfers runner check-recipe -j2
@@ -94,32 +85,23 @@ jobs:
     if: ${{ inputs.lint }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    name: Workflow lint
+    name: Lint
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check shell scripts
+        run: |
+          shellcheck --version
+          python3 -B -S .github/scripts/diagnostics.py check-shell-scripts
       - name: Install actionlint
         run: python3 -S .github/scripts/diagnostics.py install-actionlint
       - name: Version
         run: actionlint -version
       - name: Check workflows
         run: actionlint -color -ignore '^label "ubuntu-26\.04(-arm)?" is unknown\.'
-      - name: Check result gate
-        run: python3 -S .github/scripts/test-results.py
       - name: Check helpers
-        run: |
-          python3 -S .github/scripts/test-changes.py
-          python3 -S .github/scripts/test-guest.py
-          python3 -S .github/scripts/test-diagnostics.py
-          python3 -S .github/scripts/test-android.py
-          python3 -S .github/scripts/test-termux.py
-          python3 -S .github/scripts/test-storage.py
-          python3 -S .github/scripts/test-interop-metadata.py
-          python3 -S .github/scripts/test-archive.py
-          python3 -S .github/scripts/test-interop-policy.py
-          python3 -S .github/scripts/test-interop.py
-          python3 -S .github/scripts/test-transfers.py
+        run: python3 -B -S .github/scripts/diagnostics.py check-helpers
       - name: Check Python runtime
         run: python3 -S testsuite/runtests.py --describe-tests > /dev/null
 
@@ -139,8 +121,8 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang acl libacl1-dev attr libattr1-dev liblz4-dev libzstd-dev libxxhash-dev libidn2-dev openssl
+          sh .github/scripts/ubuntu-apt.sh update
+          sh .github/scripts/ubuntu-apt.sh install -y clang acl libacl1-dev attr libattr1-dev liblz4-dev libzstd-dev libxxhash-dev libidn2-dev openssl
           echo "/usr/local/bin" >>"$GITHUB_PATH"
       - name: Configure
         # Exercise release behaviour with assertions disabled
@@ -183,8 +165,8 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y acl libacl1-dev attr libattr1-dev liblz4-dev libzstd-dev libxxhash-dev libidn2-dev python3-cmarkgfm openssl gcovr
+          sh .github/scripts/ubuntu-apt.sh update
+          sh .github/scripts/ubuntu-apt.sh install -y acl libacl1-dev attr libattr1-dev liblz4-dev libzstd-dev libxxhash-dev libidn2-dev python3-cmarkgfm openssl gcovr
           echo "/usr/local/bin" >>"$GITHUB_PATH"
       - name: Configure
         run: ./configure --enable-coverage --with-rrsync
@@ -213,11 +195,13 @@ jobs:
             coverage
             coverage-tcp
 
-  clang_21:
-    if: ${{ inputs.clang_21 }}
+  static_analysis:
+    if: ${{ inputs.static_analysis }}
     runs-on: ubuntu-26.04
     timeout-minutes: 45
-    name: Clang 21
+    name: Static analysis
+    env:
+      LLVM_MAJOR: '23'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -225,19 +209,84 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-21 clang-tools-21 acl libacl1-dev attr libattr1-dev liblz4-dev libidn2-dev libzstd-dev libxxhash-dev libpopt-dev openssl
-      - name: Compiler version
-        run: clang-21 --version
+          llvm_sources=$(mktemp -d "$RUNNER_TEMP/rsync-llvm.XXXXXXXX")
+          trap 'rm -f -- "$llvm_sources/llvm.list"; rmdir -- "$llvm_sources"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 --max-time 30 \
+            --output "$RUNNER_TEMP/llvm.asc" https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo install -D -m 644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          printf '%s %s\n' \
+            'deb [signed-by=/etc/apt/keyrings/llvm.asc,6084F3CF814B57C1CF12EFD515CF4D18AF4F7421] https://apt.llvm.org/resolute/' \
+            "llvm-toolchain-resolute-$LLVM_MAJOR main" > "$llvm_sources/llvm.list"
+          set -- -o "Dir::Etc::SourceParts=$llvm_sources" -o Acquire::Retries=3
+          sh .github/scripts/ubuntu-apt.sh "$@" update
+          sh .github/scripts/ubuntu-apt.sh "$@" install -y --no-install-recommends \
+            "clang-$LLVM_MAJOR" "clang-tools-$LLVM_MAJOR" cppcheck acl libacl1-dev attr libattr1-dev \
+            liblz4-dev libidn2-dev libzstd-dev libxxhash-dev libpopt-dev libssl-dev openssl
+      - name: Tool versions
+        run: |
+          "clang-$LLVM_MAJOR" --version
+          cppcheck --version
       - name: Configure
-        run: scan-build-21 ./configure --with-rrsync --disable-md2man
-      - name: Analyse
-        run: python3 -S .github/scripts/diagnostics.py scan
+        run: |
+          "scan-build-$LLVM_MAJOR" --use-cc="clang-$LLVM_MAJOR" --use-c++="clang++-$LLVM_MAJOR" \
+            ./configure --with-rrsync --disable-md2man
+      - name: Clang static analyser
+        run: python3 -B -S .github/scripts/diagnostics.py scan "$LLVM_MAJOR"
+      - name: Cppcheck
+        run: python3 -B -S .github/scripts/diagnostics.py cppcheck
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           retention-days: 45
-          name: scan-build-report-clang21
+          name: scan-build-report
           path: scan-report
           if-no-files-found: ignore
+
+  versions:
+    name: Archived peers
+    needs: [lint, python_37, asan, coverage, static_analysis]
+    if: ${{ !cancelled() && inputs.versions }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sh .github/scripts/ubuntu-apt.sh update
+          sh .github/scripts/ubuntu-apt.sh install acl libacl1-dev attr libattr1-dev liblz4-dev libzstd-dev libxxhash-dev libidn2-dev python3-cmarkgfm openssl
+          echo "/usr/local/bin" >>"$GITHUB_PATH"
+      - name: Configure
+        run: ./configure --with-rrsync
+      - name: Build
+        id: build
+        run: make check-progs
+      - name: Version
+        run: ./rsync --version
+      - name: Validate profiles
+        run: python3 -S testsuite/runtests.py profile --rsync-bin="$PWD/rsync"
+      - name: Tests (archived primary)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 -S .github/scripts/versions.py --role primary --output test-results/version-mix/primary
+      - name: Upload primary receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          retention-days: 45
+          name: version-mix-primary-receipts
+          if-no-files-found: error
+          path: test-results/version-mix/primary
+      - name: Tests (archived secondary)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 -S .github/scripts/versions.py --role secondary --output test-results/version-mix/secondary
+      - name: Upload secondary receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          retention-days: 45
+          name: version-mix-secondary-receipts
+          if-no-files-found: error
+          path: test-results/version-mix/secondary

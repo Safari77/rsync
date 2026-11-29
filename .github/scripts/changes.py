@@ -6,16 +6,16 @@ import subprocess
 import sys
 
 
-FAMILIES = ('linux', 'bsd', 'macos', 'other', 'versions', 'android',
+FAMILIES = ('linux', 'bsd', 'macos', 'other', 'android',
             'archive', 'diagnostics', 'valgrind', 'interoperability')
-OUTPUTS = (*FAMILIES, 'asan', 'coverage', 'clang')
+OUTPUTS = (*FAMILIES, 'versions', 'asan', 'coverage', 'static_analysis')
 ARCHIVE_DOCUMENTS = {
     'rsync-ssl.1.md', 'rsyncd.conf.5.md', 'support/rrsync.1.md',
     'rsync.1', 'rsync.1.html', 'rsync-ssl.1', 'rsync-ssl.1.html',
     'rsyncd.conf.5', 'rsyncd.conf.5.html', 'rrsync.1', 'rrsync.1.html',
 }
 NO_TEST_FILES = {
-    'COPYING', 'INSTALL.md', 'NEWS.md', 'README.md', 'SECURITY.md', 'TODO',
+    '.editorconfig', 'COPYING', 'INSTALL.md', 'NEWS.md', 'README.md', 'SECURITY.md', 'TODO',
     'csprotocol.txt', 'tech_report.tex', '.github/INTEROPERABILITY.md',
     'old_versions/README.md', 'testsuite/README.md', '.github/FUNDING.yml', 'rsync-web/.gitignore',
     'rsync-web/rsync-and-debian/.cvsignore',
@@ -58,10 +58,10 @@ def workflow(selected, name):
         'bsd.yml': ('bsd', 'diagnostics'),
         'macos.yml': ('macos', 'diagnostics'),
         'other.yml': ('other', 'diagnostics'),
-        'versions.yml': ('versions', 'diagnostics'),
+        'versions.yml': ('versions', 'diagnostics'),  # The workflow deletion is a selected change.
         'android.yml': ('android', 'diagnostics'),
         'archive.yml': ('archive', 'diagnostics'),
-        'diagnostics.yml': ('diagnostics', 'asan', 'coverage', 'clang'),
+        'diagnostics.yml': ('diagnostics', 'versions', 'asan', 'coverage', 'static_analysis'),
         'valgrind.yml': ('valgrind', 'diagnostics'),
         'interoperability.yml': ('interoperability', 'diagnostics'),
         'interoperability-cleanup.yml': ('interoperability', 'diagnostics'),
@@ -91,7 +91,9 @@ def script(selected, name):
     elif base == 'diagnostics':
         enable(selected, 'diagnostics')
         if not test:
-            enable(selected, 'valgrind', 'asan', 'coverage', 'clang')
+            enable(selected, 'valgrind', 'asan', 'coverage', 'static_analysis')
+    elif name == 'cppcheck.cfg':
+        enable(selected, 'diagnostics', 'static_analysis')
     elif base == 'changes' and not test:
         enable(selected, *OUTPUTS)
     elif base == 'check-results' and not test:
@@ -104,6 +106,9 @@ def script(selected, name):
         enable(selected, 'linux', 'diagnostics')
     elif name == 'install-cygwin.ps1':
         enable(selected, 'other', 'diagnostics')
+    elif name == 'ubuntu-apt.sh':
+        enable(selected, 'linux', 'bsd', 'other', 'android', 'archive', 'diagnostics', 'versions',
+               'valgrind', 'interoperability', 'asan', 'coverage', 'static_analysis')
     else:
         raise ValueError('Unclassified changed path: ' + repr('.github/scripts/' + name))
 
@@ -146,6 +151,8 @@ def select(paths):
             enable(selected, *OUTPUTS)
         elif path in ARCHIVE_DOCUMENTS:
             enable(selected, 'archive', 'diagnostics')
+        elif path == 'rsync-web/backup.txt':
+            enable(selected, 'diagnostics')
         elif no_tests(path):
             continue
         elif path.startswith('testsuite/'):
@@ -156,7 +163,8 @@ def select(paths):
             workflow(selected, parsed.name)
         elif parsed.parent == PurePosixPath('.github/scripts'):
             script(selected, parsed.name)
-        elif path.startswith('.github/actions/interoperability/'):
+        elif path.startswith(('.github/actions/interoperability/',
+                              '.github/actions/interop-upload/')):
             enable(selected, 'interoperability', 'diagnostics')
         elif (path in FULL_CHECK_FILES or path.startswith(FULL_CHECK_DIRS)
               or len(parsed.parts) == 1 and parsed.suffix in SOURCE_SUFFIXES):
@@ -166,30 +174,20 @@ def select(paths):
     return selected
 
 
-def changed_paths(event, event_name):
+def pull_request_paths(event):
     if not isinstance(event, dict):
         raise ValueError('Invalid CI event')
-    if event_name == 'pull_request':
-        request = event.get('pull_request')
-        if not isinstance(request, dict):
-            raise ValueError('Pull request event has no request')
-        base = request.get('base', {}).get('sha', '')
-        head = request.get('head', {}).get('sha', '')
-        separator = '...'
-    elif event_name == 'push':
-        base, head = event.get('before', ''), event.get('after', '')
-        separator = '..'
-    else:
-        raise ValueError('Unsupported CI event')
+    request = event.get('pull_request')
+    if not isinstance(request, dict):
+        raise ValueError('Pull request event has no request')
+    base = request.get('base', {}).get('sha', '')
+    head = request.get('head', {}).get('sha', '')
     if (not isinstance(base, str) or not isinstance(head, str)
             or not re.fullmatch(r'[0-9a-f]{40}', base) or not re.fullmatch(r'[0-9a-f]{40}', head)
-            or head == '0' * 40 or event_name == 'pull_request' and base == '0' * 40):
+            or base == '0' * 40 or head == '0' * 40):
         raise ValueError('Invalid change revisions')
-    if base == '0' * 40:
-        command = ['git', 'ls-tree', '--name-only', '-r', '-z', head]
-    else:
-        command = ['git', 'diff', '--name-only', '--no-renames', '-z', '--diff-filter=ACDMRTUXB',
-                   base + separator + head]
+    command = ['git', 'diff', '--name-only', '--no-renames', '-z', '--diff-filter=ACDMRTUXB',
+               base + '...' + head]
     result = subprocess.run(command, capture_output=True, timeout=30)
     if result.returncode or len(result.stdout) > 1024 * 1024:
         raise ValueError('Cannot determine changed paths')
@@ -201,10 +199,10 @@ def changed_paths(event, event_name):
 
 def main():
     event_name = os.environ.get('GITHUB_EVENT_NAME')
-    if event_name in ('pull_request', 'push'):
+    if event_name == 'pull_request':
         event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-        selected = select(changed_paths(event, event_name))
-    elif event_name in ('schedule', 'workflow_dispatch'):
+        selected = select(pull_request_paths(event))
+    elif event_name in ('push', 'schedule', 'workflow_dispatch'):
         selected = full()
     else:
         raise ValueError('Unsupported CI event')
