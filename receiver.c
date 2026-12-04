@@ -57,6 +57,7 @@ extern int preallocate_files;
 extern int keep_partial;
 extern int checksum_seed;
 extern int whole_file;
+extern int stream_source;
 extern int inplace;
 extern int inplace_partial;
 extern int allowed_lull;
@@ -455,7 +456,7 @@ int open_tmpfile(char *fnametmp, const char *fname, struct file_struct *file)
 	 * (it may legitimately point outside the tree); the deep-entry-dir fallback,
 	 * when the held-dirfd cache declines, gets the strict transfer-path one. */
 	if (secure_relpath_active()) {
-		int dfd = held_dfd_for(fnametmp, file);
+		int dfd = held_dfd_for(fnametmp, file, NULL);
 		if (dfd >= 0) {
 			char *slash = strrchr(fnametmp, '/');
 			fd = do_mkstemp_atfd(dfd, slash ? slash + 1 : fnametmp,
@@ -500,7 +501,8 @@ static int fsync_check(int fd)
 }
 
 static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
-			const char *fname, int fd, struct file_struct *file, int inplace_sizing)
+			const char *fname, int fd, struct file_struct *file, int inplace_sizing,
+			int output_is_device)
 {
 	static char file_sum1[MAX_DIGEST_LEN];
 	struct map_struct *mapbuf;
@@ -526,8 +528,9 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
 #endif
 	if (inplace_sizing) {
 #ifdef HAVE_FTRUNCATE
-		/* The most compatible way to create a sparse file is to start with no length. */
-		if (sparse_files > 0 && whole_file && fd >= 0 && do_ftruncate(fd, 0) == 0)
+		/* Start a sparse replacement at zero but retain an active append's prefix. */
+		if (sparse_files > 0 && whole_file && append_mode <= 0
+		 && fd >= 0 && do_ftruncate(fd, 0) == 0)
 			preallocated_len = 0;
 		else
 #endif
@@ -678,6 +681,11 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
 		offset += len;
 	}
 
+	if (stream_source && fd != -1 && offset != total_size) {
+		rprintf(FERROR, "FIFO output length differs from the declared stream size\n");
+		exit_cleanup(RERR_FILEIO);
+	}
+
 	if (fd != -1 && offset > 0) {
 		if (sparse_files > 0) {
 			if (sparse_end(fd, offset, updating_basis_or_equiv) != 0)
@@ -693,10 +701,13 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
 	/* inplace: New data could be shorter than old data.
 	 * preallocate_files: total_size could have been an overestimate.
 	 *     Cut off any extra preallocated zeros from dest file. */
-	if ((inplace_sizing || preallocated_len > offset) && fd != -1 && !IS_DEVICE(file->mode)) {
+	if ((inplace_sizing || preallocated_len > offset) && fd != -1
+	 && !output_is_device && !IS_DEVICE(file->mode)) {
 		if (do_ftruncate(fd, offset) < 0)
 			rsyserr(FERROR_XFER, errno, "ftruncate failed on %s", full_fname(fname));
 	}
+#else
+	(void)output_is_device;
 #endif
 
 	if (INFO_GTE(PROGRESS, 1))
@@ -724,7 +735,7 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
 
 static void discard_receive_data(int f_in, struct file_struct *file)
 {
-	receive_data(f_in, NULL, -1, 0, NULL, -1, file, 0);
+	receive_data(f_in, NULL, -1, 0, NULL, -1, file, 0, 0);
 }
 
 static void record_placement(int *log_fd, const char *name)
@@ -869,7 +880,6 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 	const char *parent_dirname = "";
 #endif
 	int ndx, recv_ok, one_inplace, write_to_device;
-	mode_t write_devices_saved_mode = 0;
 
 	reset_basis_parent_cache();
 
@@ -887,6 +897,7 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 	while (1) {
 		const char *basedir = NULL;
 		int per_dir_basis_ndx = -1;
+		BOOL basis_has_stat = False;
 
 		cleanup_disable();
 
@@ -1126,6 +1137,17 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 		 * planted one avoids both an escape and a basis-content info-leak.
 		 * Otherwise use secure_basis_open, which also tolerates an operator-
 		 * trusted absolute fnamecmp (e.g. an absolute --partial-dir basis). */
+#ifdef SUPPORT_STREAM_SOURCE
+		if (stream_source) {
+			fd1 = open_stream_basis(fnamecmp, &st);
+			if (fd1 >= 0)
+				basis_has_stat = True;
+			else if (errno != ENOENT) {
+				rsyserr(FERROR, errno, "cannot open regular FIFO transfer destination %s", full_fname(fnamecmp));
+				exit_cleanup(RERR_FILEIO);
+			}
+		} else
+#endif
 		if (per_dir_basis_ndx >= 0) {
 			fd1 = open_per_dir_basis(per_dir_basis_root_fd, basis_dir[per_dir_basis_ndx],
 						 fname, fnamecmpbuf, &st);
@@ -1140,8 +1162,10 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 				continue;
 			}
 			fnamecmp = fnamecmpbuf;
+			basis_has_stat = True;
 		} else {
 			int bdfd;
+			const char *basis_leaf;
 			BOOL backup_basis = fnamecmp_type == FNAMECMP_BACKUP && inplace && make_backups > 0;
 
 			if (backup_basis && !begin_backup_read())
@@ -1153,11 +1177,9 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 				/* The relative partial path contains peer-derived directory
 				 * components.  It is not an operator-trusted path as a whole. */
 				fd1 = secure_relative_open(NULL, fnamecmp, O_RDONLY, 0);
-			} else if (!basedir && (bdfd = held_dfd_for(fnamecmp, file)) >= 0) {
-				const char *slash;
+			} else if (!basedir && (bdfd = held_dfd_for(fnamecmp, file, &basis_leaf)) >= 0) {
 				assert(fnamecmp != NULL); /* set on every path above */
-				slash = strrchr(fnamecmp, '/');
-				fd1 = do_open_atfd(bdfd, slash ? slash + 1 : fnamecmp, O_RDONLY, 0);
+				fd1 = do_open_atfd(bdfd, basis_leaf, O_RDONLY, 0);
 			} else {
 				/* An operator-supplied basis -- a --partial-dir, or an
 				 * alt-dest basedir (--copy-dest/--compare-dest/--link-dest) --
@@ -1231,7 +1253,7 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 		if (fd1 == -1) {
 			st.st_mode = 0;
 			st.st_size = 0;
-		} else if (per_dir_basis_ndx < 0 && do_fstat(fd1,&st) != 0) {
+		} else if (!basis_has_stat && do_fstat(fd1, &st) != 0) {
 			rsyserr(FERROR_XFER, errno, "fstat %s failed",
 				full_fname(fnamecmp));
 			discard_receive_data(f_in, file);
@@ -1280,6 +1302,8 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 #endif
 			file->mode = dest_mode(file->mode, st.st_mode, dflt_perms, exists);
 		}
+		if (stream_source)
+			file->mode &= ~(S_ISUID | S_ISGID | S_ISVTX);
 
 		/* We now check to see if we are writing the file "inplace" */
 		if (inplace || one_inplace)  {
@@ -1325,6 +1349,8 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 		}
 
 		if (fd2 == -1) {
+			if (stream_source)
+				exit_cleanup(RERR_FILEIO);
 			discard_receive_data(f_in, file);
 			if (fd1 != -1)
 				close(fd1);
@@ -1339,25 +1365,13 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 		else if (!am_server && INFO_GTE(NAME, 1) && INFO_EQ(PROGRESS, 1))
 			rprintf(FINFO, "%s\n", fname);
 
-		/* --write-devices writes a regular source file's content into an
-		 * existing destination device.  Flip file->mode to S_IFBLK just for
-		 * receive_data()'s ftruncate gate (!IS_DEVICE), then restore it right
-		 * after -- the file_struct was built as a regular file with no
-		 * DEV_EXTRA_CNT, so leaving it S_IFBLK would make set_stat_xattr's
-		 * F_RDEV_P() read past the allocation.  Kept tight here (after the
-		 * pre-transfer log and the fd2 bail-out) so no continue skips the
-		 * restore and dest_mode() above ran on the real mode. */
-		if (write_to_device) {
-			write_devices_saved_mode = file->mode;
-			file->mode = S_IFBLK | (file->mode & ACCESSPERMS);
-		}
-
 		/* recv file data */
-		recv_ok = receive_data(f_in, fnamecmp, fd1, st.st_size, fname, fd2, file, inplace || one_inplace);
-
-		if (write_to_device) {
-			file->mode = write_devices_saved_mode;
-			write_devices_saved_mode = 0;
+		recv_ok = receive_data(f_in, fnamecmp, fd1, st.st_size, fname, fd2, file,
+				inplace || one_inplace, write_to_device);
+		if (stream_source && recv_ok <= 0) {
+			rprintf(FERROR, "FIFO transfer of %s failed verification and cannot be retried\n",
+				full_fname(fname));
+			exit_cleanup(RERR_FILEIO);
 		}
 
 		log_item(log_code, file, iflags, NULL);
@@ -1366,13 +1380,39 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 
 		if (fd1 != -1)
 			close(fd1);
+		if (stream_source) {
+			STRUCT_STAT output;
+			if (do_fstat(fd2, &output) < 0) {
+				rsyserr(FERROR, errno, "cannot inspect temporary FIFO output %s", full_fname(fnametmp));
+				exit_cleanup(RERR_FILEIO);
+			}
+			if (output.st_size != F_LENGTH(file)) {
+				rprintf(FERROR, "Temporary FIFO output differs from the declared stream size\n");
+				exit_cleanup(RERR_FILEIO);
+			}
+		}
+#ifdef SUPPORT_FILEFLAGS
+		/* Apply flags to the verified temporary inode before it is published. */
+		if (preserve_fileflags && recv_ok > 0) {
+			int ret = do_set_fileflags_fd(fd2, NULL, F_NODUMP(file));
+			if (ret < 0) {
+				rsyserr(FERROR_XFER, errno, "failed to set file flags on %s", full_fname(fname));
+				recv_ok = -1;
+			} else if (ret > 0 && do_fsync && fsync(fd2) != 0) {
+				rsyserr(FERROR_XFER, errno, "fsync failed on %s", full_fname(fname));
+				recv_ok = -1;
+			}
+		}
+#endif
 		if (close(fd2) < 0) {
 			rsyserr(FERROR, errno, "close failed on %s",
 				full_fname(fnametmp));
 			exit_cleanup(RERR_FILEIO);
 		}
+		if (stream_source)
+			cleanup_set(fnametmp, NULL, file, -1, -1);
 
-		if ((recv_ok && (!delay_updates || !partialptr)) || inplace) {
+		if ((recv_ok > 0 && (!delay_updates || !partialptr)) || inplace) {
 			if (partialptr == fname)
 				partialptr = NULL;
 			if (!finish_transfer(fname, fnametmp, fnamecmp, partialptr, file, recv_ok, 1))

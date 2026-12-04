@@ -13,7 +13,7 @@ AC_CHECK_HEADERS(poll.h sys/fcntl.h sys/select.h fcntl.h sys/time.h sys/unistd.h
     sys/acl.h acl/libacl.h attr/xattr.h sys/xattr.h sys/extattr.h dl.h \
     popt.h popt/popt.h linux/falloc.h netinet/in_systm.h netgroup.h \
     zlib.h xxhash.h openssl/md4.h openssl/md5.h zstd.h lz4.h sys/file.h \
-    sys/resource.h bsd/string.h idn2.h wchar.h linux/ioprio.h sys/syscall.h)
+    sys/resource.h bsd/string.h idn2.h wchar.h linux/ioprio.h sys/syscall.h sys/random.h)
 AC_CHECK_HEADERS([netinet/ip.h], [], [], [[#include <netinet/in.h>]])
 AC_HEADER_MAJOR_FIXED
 
@@ -1056,6 +1056,12 @@ dnl io.c and socket.c include <poll.h> unconditionally, so the HEADER has to
 dnl be required too: a system that exposes poll() through some other header
 dnl would otherwise pass configure and then fail to compile.
 AC_CHECK_FUNCS([poll], , [AC_MSG_ERROR([rsync requires poll(); please report the platform to the rsync developers])])
+case $host_os in
+    linux*)
+        AC_CHECK_HEADERS([linux/magic.h sys/vfs.h])
+        AC_CHECK_FUNCS([clock_gettime fstatfs])
+        ;;
+esac
 if test x"$ac_cv_header_poll_h" != x"yes"; then
     AC_MSG_ERROR([rsync requires <poll.h>; please report the platform to the rsync developers])
 fi
@@ -1080,7 +1086,7 @@ AC_FUNC_ALLOCA
 AC_CHECK_FUNCS(waitpid wait4 getcwd chown chmod lchmod mknod mkfifo fdopendir \
     getrlimit setrlimit \
     fchmod fstat ftruncate strchr readlink link utime utimes lutimes strftime \
-    chflags getattrlist mktime innetgr linkat mknodat mkfifoat \
+    chflags getattrlist mktime innetgr linkat mknodat mkfifoat fchdir \
     memmove lchown vsnprintf snprintf vasprintf asprintf setsid strpbrk \
     strlcat strlcpy stpcpy strtol getgroups setgroups geteuid getegid \
     setlocale setmode openat openat2 open64 lseek64 mkstemp64 mtrace va_copy __va_copy \
@@ -1088,6 +1094,49 @@ AC_CHECK_FUNCS(waitpid wait4 getcwd chown chmod lchmod mknod mkfifo fdopendir \
     extattr_get_link sigaction sigprocmask setattrlist getgrouplist \
     initgroups utimensat futimens posix_fallocate attropen setvbuf nanosleep usleep \
     setenv unsetenv mbrtowc setpriority)
+
+AC_CACHE_CHECK([for FreeBSD descriptor-based file flags], [rsync_cv_fileflags], [
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#ifndef __FreeBSD__
+#error FreeBSD file flags required
+#endif]], [[
+        struct stat st;
+        int fd = openat(AT_FDCWD, ".", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        (void) &chflagsat;
+        if (fstat(fd, &st) < 0)
+            return 1;
+        return chflagsat(fd, "", st.st_flags | UF_NODUMP, AT_EMPTY_PATH);
+    ]])], [rsync_cv_fileflags=yes], [rsync_cv_fileflags=no])
+])
+if test x"$rsync_cv_fileflags" = xyes; then
+    AC_DEFINE([SUPPORT_FILEFLAGS], 1, [Define to 1 for FreeBSD descriptor-based file flags.])
+fi
+
+dnl Require the socket header to declare bindat() as well as a linkable symbol.
+AC_CACHE_CHECK([for usable bindat()], [rsync_cv_HAVE_BINDAT], [
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include <sys/types.h>
+#include <sys/socket.h>
+]], [[
+        (void) &bindat;
+        return bindat(-1, -1, 0, 0);
+]])], [rsync_cv_HAVE_BINDAT=yes], [rsync_cv_HAVE_BINDAT=no])])
+if test x"$rsync_cv_HAVE_BINDAT" = x"yes"; then
+    AC_DEFINE(HAVE_BINDAT, 1, [Define to 1 if bindat() is declared and can be linked.])
+fi
+
+AC_CACHE_CHECK([whether the compiler targets illumos], [rsync_cv_target_illumos], [
+    AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+#ifndef __illumos__
+#error not an illumos target
+#endif
+int main(void) { return 0; }
+]])], [rsync_cv_target_illumos=yes], [rsync_cv_target_illumos=no])])
+if test x"$rsync_cv_target_illumos" = x"yes"; then
+    AC_DEFINE(RSYNC_TARGET_ILLUMOS, 1, [Define to 1 if the compiler targets illumos.])
+fi
 
 dnl A link-only probe can find a symbol hidden by the target SDK headers.
 dnl Verify that each codeset query is declared and can actually be called.
@@ -1117,6 +1166,21 @@ AC_CACHE_CHECK([for usable nl_langinfo(CODESET)], [rsync_cv_HAVE_NL_LANGINFO_COD
 ])
 if test x"$rsync_cv_HAVE_NL_LANGINFO_CODESET" = xyes; then
     AC_DEFINE([HAVE_NL_LANGINFO], 1, [Define to 1 if nl_langinfo(CODESET) is usable.])
+fi
+
+dnl A libc stub can export getentropy() while the target headers hide it.
+AC_CACHE_CHECK([for usable getentropy()], [rsync_cv_HAVE_GETENTROPY], [
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <unistd.h>
+#ifdef HAVE_SYS_RANDOM_H
+#include <sys/random.h>
+#endif]], [[
+        unsigned char byte;
+        (void) &getentropy;
+        return getentropy(&byte, sizeof byte);
+    ]])], [rsync_cv_HAVE_GETENTROPY=yes], [rsync_cv_HAVE_GETENTROPY=no])
+])
+if test x"$rsync_cv_HAVE_GETENTROPY" = xyes; then
+    AC_DEFINE([HAVE_GETENTROPY], 1, [Define to 1 if getentropy() is declared and can be linked.])
 fi
 
 dnl dirfd() is a macro or static inline on several systems (the BSDs), so the

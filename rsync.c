@@ -51,6 +51,8 @@ extern int got_kill_signal;
 extern int called_from_signal_handler;
 extern int inc_recurse;
 extern int inplace;
+extern int stream_source;
+extern int got_xfer_error;
 extern int flist_eof;
 extern int file_old_total;
 extern int keep_dirlinks;
@@ -70,6 +72,7 @@ extern char *iconv_opt;
 #define UPDATED_ACLS  (1<<4)
 #define UPDATED_MODE  (1<<5)
 #define UPDATED_CRTIME (1<<6)
+#define UPDATED_FILEFLAGS (1<<7)
 
 const char *get_locale_charset(void)
 {
@@ -527,15 +530,15 @@ int set_file_attrs(const char *fname, struct file_struct *file, stat_x *sxp,
 
 	if (!sxp) {
 		int sret, sdfd;
+		const char *stat_leaf;
 		if (dry_run)
 			return 1;
 		/* Stat through the entry's held dir fd (like gen_entry_stat) so we
 		 * don't re-walk the full path here; link_stat_at folds in no
 		 * fake-super xattr, so only when am_root >= 0. */
-		if (am_root >= 0 && (sdfd = held_dfd_for(fname, file)) >= 0) {
-			const char *sl = strrchr(fname, '/');
-			sret = link_stat_at(sdfd, sl ? sl + 1 : fname, &sx2.st, 0);
-		} else
+		if (am_root >= 0 && (sdfd = held_dfd_for(fname, file, &stat_leaf)) >= 0)
+			sret = link_stat_at(sdfd, stat_leaf, &sx2.st, 0);
+		else
 			sret = link_stat(fname, &sx2.st, 0);
 		if (sret < 0) {
 			rsyserr(FERROR_XFER, errno, "stat %s failed",
@@ -552,11 +555,7 @@ int set_file_attrs(const char *fname, struct file_struct *file, stat_x *sxp,
 	 * issue single-component *at() calls against it instead of re-resolving
 	 * the full path each time.  -1 => fall back to the full-path wrappers
 	 * (cross-tree path such as --temp-dir/--backup-dir, or gated off). */
-	dfd = held_dfd_for(fname, file);
-	if (dfd >= 0) {
-		const char *slash = strrchr(fname, '/');
-		leaf = slash ? slash + 1 : fname;
-	}
+	dfd = held_dfd_for(fname, file, &leaf);
 
 #if defined SUPPORT_XATTRS || defined SUPPORT_ACLS
 	/* Pin a regular-file/dir/fifo entry via the held dir fd with O_NOFOLLOW so
@@ -855,6 +854,19 @@ int set_file_attrs(const char *fname, struct file_struct *file, stat_x *sxp,
 	}
 #endif
 
+#ifdef SUPPORT_FILEFLAGS
+	if (flags & ATTRS_SET_FILEFLAGS && !dry_run
+	 && F_NODUMP(file) != ((sxp->st.st_flags & UF_NODUMP) != 0)) {
+		int ret = do_set_fileflags(fname, dfd, leaf, &sxp->st, F_NODUMP(file));
+		if (ret < 0) {
+			rsyserr(FERROR_XFER, errno, "failed to set file flags on %s", full_fname(fname));
+			goto failed;
+		}
+		if (ret > 0)
+			updated |= UPDATED_FILEFLAGS;
+	}
+#endif
+
 	if (INFO_GTE(NAME, 2) && flags & ATTRS_REPORT) {
 		if (updated)
 			rprintf(FCLIENT, "%s\n", fname);
@@ -933,7 +945,7 @@ int finish_transfer(const char *fname, const char *fnametmp,
 	BOOL backup_basis = False;
 	const char *temp_copy_name = partialptr && *partialptr != '/' ? partialptr : NULL;
 
-	if (dest_chmod_modes)
+	if (dest_chmod_modes || stream_source)
 		attr_flags |= ATTRS_REQUIRE_SUCCESS;
 
 	if (inplace) {
@@ -965,6 +977,8 @@ int finish_transfer(const char *fname, const char *fnametmp,
 	operator_path_resolve = 0;
 	if (backup_basis && !end_backup_access())
 		return 0;
+	if (stream_source && (ret < 0 || got_xfer_error))
+		exit_cleanup(RERR_FILEIO);
 	if (ret < 0) {
 		rsyserr(FERROR_XFER, errno, "cannot prepare backup attributes for %s", full_fname(fname));
 		do_unlink_at(fnametmp);
@@ -974,6 +988,14 @@ int finish_transfer(const char *fname, const char *fnametmp,
 	/* move tmp file over real file */
 	if (DEBUG_GTE(RECV, 1))
 		rprintf(FINFO, "renaming %s to %s\n", fnametmp, fname);
+	if (stream_source) {
+		/* Leave the unplaced temporary file with the receiver's cleanup. */
+		if (do_rename_at(fnametmp, fname) == 0)
+			return 1;
+		rsyserr(FERROR, errno, "cannot rename temporary FIFO output %s to %s",
+			full_fname(fnametmp), fname);
+		exit_cleanup(RERR_FILEIO);
+	}
 	/* A copy fallback would publish before the requested mode was applied. */
 	ret = dest_chmod_modes ? do_rename_at(fnametmp, fname)
 	    : robust_rename(fnametmp, fname, temp_copy_name, file->mode, file);

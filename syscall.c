@@ -32,11 +32,26 @@
 #undef O_RESOLVE_BENEATH
 #endif
 
-#if !defined MKNOD_CREATES_SOCKETS && defined HAVE_SYS_UN_H
-#include <sys/un.h>	/* for the socket+bind() fallback in do_mknod() */
+#ifdef HAVE_SYS_UN_H
+#include <sys/un.h>
+#endif
+/* A checked parent is not sufficient on kernels whose bind() follows the
+ * final symlink. Enable this fallback only for known no-follow backends.
+ * illumos uses exclusive creation; that does not establish Oracle Solaris
+ * behaviour even though both identify themselves as SunOS. */
+#if defined AT_FDCWD && defined O_NOFOLLOW && defined O_DIRECTORY && defined HAVE_SYS_UN_H \
+ && (defined __linux__ || defined __FreeBSD__ || defined __OpenBSD__ \
+  || defined __DragonFly__ || defined RSYNC_TARGET_ILLUMOS)
+#define HAVE_NOFOLLOW_SOCKET_BIND 1
+#if defined __FreeBSD__ && defined HAVE_BINDAT
+#define USE_SOCKET_BINDAT 1
+#endif
 #endif
 #ifdef HAVE_SYS_ATTR_H
 #include <sys/attr.h>
+#endif
+#ifdef HAVE_SYS_RANDOM_H
+#include <sys/random.h>
 #endif
 
 #if defined HAVE_SYS_FALLOCATE && !defined HAVE_FALLOCATE
@@ -45,6 +60,10 @@
 
 #ifdef __linux__
 #include <sys/syscall.h>	/* SYS_fchmodat2 / SYS_fallocate raw-syscall wrappers */
+#endif
+#ifdef SUPPORT_STREAM_SOURCE
+#include <linux/magic.h>
+#include <sys/vfs.h>
 #endif
 
 #include "ifuncs.h"
@@ -1221,26 +1240,18 @@ int do_unlink(const char *path)
 	return unlink(path);
 }
 
-/*
-  Symlink-race-safe variant of do_unlink() for receiver-side use. See
-  the comment on do_chmod_at() for the threat model. unlink() resolves
-  parent components, so a parent-symlink swap can delete an outside
-  file under the daemon's authority. Defence: open the parent of path
-  under secure_relative_open() and use unlinkat() (flags=0) against
-  that dirfd.
-
-  Falls through to do_unlink() for the same dry-run / non-daemon /
-  chrooted / no-parent / absolute-path cases as the other wrappers.
-*/
-int do_unlink_at(const char *path)
+/* Resolve the parent identically for file and directory removal.  The leaf
+ * operation differs only by AT_REMOVEDIR; both retain the same path-policy
+ * fallbacks and close the owned parent descriptor after unlinkat(). */
+static int do_remove_at(const char *path, int remove_dir)
 {
 #ifdef AT_FDCWD
-	extern int am_daemon, am_chrooted;
 	char dirpath[MAXPATHLEN];
 	const char *bname;
 	const char *slash;
 	int dfd, ret, e;
 	size_t dlen;
+	int flags = remove_dir ? AT_REMOVEDIR : 0;
 
 	if (dry_run) return 0;
 	RETURN_ERROR_IF_RO_OR_LO;
@@ -1249,11 +1260,11 @@ int do_unlink_at(const char *path)
 #if defined O_NOFOLLOW && defined O_DIRECTORY
 	if (operator_path_resolve) {
 		if (symlink_optout_allowed())
-			return unlink(path);
+			return remove_dir ? rmdir(path) : unlink(path);
 		dfd = owner_walk_parent(path, &bname);
 		if (dfd < 0)
 			return -1;
-		ret = unlinkat(dfd, bname, 0);
+		ret = unlinkat(dfd, bname, flags);
 		e = errno;
 		close(dfd);
 		errno = e;
@@ -1262,14 +1273,14 @@ int do_unlink_at(const char *path)
 #endif
 
 	if (!secure_relpath_active())
-		return unlink(path);
+		return remove_dir ? rmdir(path) : unlink(path);
 
 	if (!path || !*path || *path == '/')
-		return unlink(path);
+		return remove_dir ? rmdir(path) : unlink(path);
 
 	slash = strrchr(path, '/');
 	if (!slash)
-		return unlink(path);
+		return remove_dir ? rmdir(path) : unlink(path);
 
 	dlen = slash - path;
 	if (dlen >= sizeof dirpath) {
@@ -1284,14 +1295,21 @@ int do_unlink_at(const char *path)
 	if (dfd < 0)
 		return -1;
 
-	ret = unlinkat(dfd, bname, 0);
+	ret = unlinkat(dfd, bname, flags);
 	e = errno;
 	close(dfd);
 	errno = e;
 	return ret;
 #else
-	return do_unlink(path);
+	if (dry_run) return 0;
+	RETURN_ERROR_IF_RO_OR_LO;
+	return remove_dir ? rmdir(path) : unlink(path);
 #endif
+}
+
+int do_unlink_at(const char *path)
+{
+	return do_remove_at(path, 0);
 }
 
 #ifdef SUPPORT_LINKS
@@ -1858,16 +1876,12 @@ int do_mknod(const char *pathname, mode_t mode, dev_t dev)
   O_NOFOLLOW so a pre-planted symlink at the basename can't redirect
   the file creation -- top-level paths included (the previous code fell
   through to the bare-path do_mknod() there, whose plain open() followed
-  such a symlink). On Linux, sockets are recreated with mknodat() like any
-  other special file; on systems where mknod() can't create sockets the
-  at-variant fails instead of re-resolving an unsafe parent.
+  such a symlink). The fd-relative creator also handles sockets where the
+  platform needs bind() instead of mknodat().
 */
 int do_mknod_at(const char *pathname, mode_t mode, dev_t dev)
 {
-	/* HAVE_MKNODAT: older Darwin declares AT_FDCWD but not mknodat(), so
-	 * the at-variant won't build there; fall back to do_mknod() (#896). */
-#if defined(AT_FDCWD) && defined(HAVE_MKNODAT)
-	extern int am_daemon, am_chrooted;
+#if defined AT_FDCWD && (defined HAVE_MKNODAT || defined HAVE_NOFOLLOW_SOCKET_BIND)
 	char dirpath[MAXPATHLEN];
 	const char *bname;
 	const char *slash;
@@ -1877,119 +1891,50 @@ int do_mknod_at(const char *pathname, mode_t mode, dev_t dev)
 
 	if (dry_run) return 0;
 	RETURN_ERROR_IF_RO_OR_LO;
+	RETURN_ERROR_IF_NULL(pathname);
+
+#ifndef HAVE_MKNODAT
+	/* Older Darwin lacks mknodat() (#896). Socket binds do not need it. */
+	if (!S_ISSOCK(mode))
+		return do_mknod(pathname, mode, dev);
+#endif
 
 #if defined O_NOFOLLOW && defined O_DIRECTORY
 	if (operator_path_resolve) {
 		if (symlink_optout_allowed())
 			return do_mknod(pathname, mode, dev);
 		dfd = owner_walk_parent(pathname, &bname);
-		if (dfd < 0)
-			return -1;
-		if (am_root < 0) {
-			/* Fake-super represents a special file with an inert regular
-			 * placeholder.  Keep that representation when the destination
-			 * is an operator path, but create it relative to the verified
-			 * parent so the confinement guarantee is unchanged. */
-			int fd = openat(dfd, bname,
-				O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
-				S_IWUSR | S_IRUSR);
-			ret = fd < 0 ? -1 : close(fd);
-		} else {
-			ret = mknodat(dfd, bname, mode, dev);
-		}
-		if (ret < 0 && am_root >= 0) {
-			/* mknodat() can't make a FIFO/socket on the BSDs/macOS/
-			 * Solaris (EINVAL); retry race-safely on the held dirfd,
-			 * mirroring the secure-relpath path below.  Without this a
-			 * FIFO backup to an operator --backup-dir fails there. */
-#ifdef HAVE_MKFIFOAT
-			if (S_ISFIFO(mode))
-				ret = mkfifoat(dfd, bname, mode);
-			else
-#endif
-			if (S_ISSOCK(mode))
-				errno = EOPNOTSUPP; /* no dirfd-relative socket bind */
-		}
-		e = errno;
-		close(dfd);
-		errno = e;
-		return ret;
-	}
-#endif
-
-	if (!secure_relpath_active())
-		return do_mknod(pathname, mode, dev);
-
-	if (!pathname || !*pathname || *pathname == '/')
-		return do_mknod(pathname, mode, dev);
-
-	/* A path with a slash needs secure_relative_open to confine its
-	 * parent resolution; a top-level path lives in CWD (AT_FDCWD) with
-	 * no parent to subvert. The final component is protected below
-	 * regardless. */
-	slash = strrchr(pathname, '/');
-	if (slash) {
-		dlen = slash - pathname;
-		if (dlen >= sizeof dirpath) {
-			errno = ENAMETOOLONG;
-			return -1;
-		}
-		memcpy(dirpath, pathname, dlen);
-		dirpath[dlen] = '\0';
-		bname = slash + 1;
-		dfd = secure_relative_dirfd(NULL, dirpath);
-		if (dfd < 0)
-			return -1;
 		owns = True;
-	} else {
-		bname = pathname;
-	}
-
-	if (am_root < 0) {
-		/* For --fake-super, do_mknod creates a regular empty
-		 * file as a placeholder for the special-file metadata
-		 * (which is stored in xattrs elsewhere). Do that against
-		 * the (secure or AT_FDCWD) dirfd, with O_NOFOLLOW so a
-		 * pre-planted symlink at the basename can't redirect the
-		 * file creation. */
-		int fd = openat(dfd, bname,
-				O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
-				S_IWUSR | S_IRUSR);
-		if (fd < 0) {
-			e = errno;
-			if (owns) close(dfd);
-			errno = e;
-			return -1;
-		}
-		ret = (close(fd) < 0) ? -1 : 0;
-		e = errno;
-		if (owns) close(dfd);
-		errno = e;
-		return ret;
-	}
-
-	/* Try mknodat first (handles every type on Linux); on failure retry
-	 * race-safely with the type-specific primitive.  Decided per call --
-	 * the capability is filesystem-dependent (see do_mknod()). */
-	ret = mknodat(dfd, bname, mode, dev);
-	if (ret < 0) {
-#ifdef HAVE_MKFIFOAT
-		if (S_ISFIFO(mode))
-			ret = mkfifoat(dfd, bname, mode);
-		else
+	} else
 #endif
-		if (S_ISSOCK(mode)) {
-			/* There is no dirfd-relative socket bind without
-			 * /proc/self/fd: a top-level path can bind via
-			 * do_mknod(), but a nested one fails safe rather than
-			 * re-resolve a potentially unsafe parent. */
-			if (dfd == AT_FDCWD)
-				ret = do_mknod(pathname, mode, dev);
-			else
-				errno = EOPNOTSUPP;
+	{
+		if (!secure_relpath_active() || !*pathname || *pathname == '/')
+			return do_mknod(pathname, mode, dev);
+
+		bname = pathname;
+		slash = strrchr(pathname, '/');
+		if (slash) {
+			dlen = slash - pathname;
+			if (dlen >= sizeof dirpath) {
+				errno = ENAMETOOLONG;
+				return -1;
+			}
+			memcpy(dirpath, pathname, dlen);
+			dirpath[dlen] = '\0';
+			bname = slash + 1;
+			dfd = secure_relative_dirfd(NULL, dirpath);
+			owns = True;
 		}
-		/* else: regular/device node -- keep mknodat()'s errno */
 	}
+	if (owns && dfd < 0)
+		return -1;
+
+	ret = do_mknod_atfd(dfd, bname, mode, dev);
+#ifndef HAVE_NOFOLLOW_SOCKET_BIND
+	/* Keep the existing single-component fallback on these platforms. */
+	if (ret < 0 && errno == EOPNOTSUPP && dfd == AT_FDCWD && am_root >= 0 && S_ISSOCK(mode))
+		return do_mknod(pathname, mode, dev);
+#endif
 	e = errno;
 	if (owns) close(dfd);
 	errno = e;
@@ -2013,64 +1958,7 @@ int do_rmdir(const char *pathname)
 */
 int do_rmdir_at(const char *pathname)
 {
-#ifdef AT_FDCWD
-	extern int am_daemon, am_chrooted;
-	char dirpath[MAXPATHLEN];
-	const char *bname;
-	const char *slash;
-	int dfd, ret, e;
-	size_t dlen;
-
-	if (dry_run) return 0;
-	RETURN_ERROR_IF_RO_OR_LO;
-	RETURN_ERROR_IF_NULL(pathname);
-
-#if defined O_NOFOLLOW && defined O_DIRECTORY
-	if (operator_path_resolve) {
-		if (symlink_optout_allowed())
-			return do_rmdir(pathname);
-		dfd = owner_walk_parent(pathname, &bname);
-		if (dfd < 0)
-			return -1;
-		ret = unlinkat(dfd, bname, AT_REMOVEDIR);
-		e = errno;
-		close(dfd);
-		errno = e;
-		return ret;
-	}
-#endif
-
-	if (!secure_relpath_active())
-		return rmdir(pathname);
-
-	if (!pathname || !*pathname || *pathname == '/')
-		return rmdir(pathname);
-
-	slash = strrchr(pathname, '/');
-	if (!slash)
-		return rmdir(pathname);
-
-	dlen = slash - pathname;
-	if (dlen >= sizeof dirpath) {
-		errno = ENAMETOOLONG;
-		return -1;
-	}
-	memcpy(dirpath, pathname, dlen);
-	dirpath[dlen] = '\0';
-	bname = slash + 1;
-
-	dfd = secure_relative_dirfd(NULL, dirpath);
-	if (dfd < 0)
-		return -1;
-
-	ret = unlinkat(dfd, bname, AT_REMOVEDIR);
-	e = errno;
-	close(dfd);
-	errno = e;
-	return ret;
-#else
-	return do_rmdir(pathname);
-#endif
+	return do_remove_at(pathname, 1);
 }
 
 int do_open(const char *pathname, int flags, mode_t mode)
@@ -2478,6 +2366,25 @@ int do_rename(const char *old_path, const char *new_path)
 	return rename(old_path, new_path);
 }
 
+#ifdef AT_FDCWD
+static int guarded_renameat(int old_dfd, const char *old_name, int new_dfd, const char *new_name)
+{
+#ifdef SUPPORT_FILEFLAGS
+	if (preserve_fileflags) {
+		STRUCT_STAT st;
+		if (do_lstat_atfd(new_dfd, new_name, &st) == 0) {
+			if (st.st_flags & PROTECTED_FILEFLAGS) {
+				errno = EPERM;
+				return -1;
+			}
+		} else if (errno != ENOENT)
+			return -1;
+	}
+#endif
+	return renameat(old_dfd, old_name, new_dfd, new_name);
+}
+#endif
+
 /*
   Symlink-race-safe variant of do_rename() for receiver-side use. See
   the comment on do_chmod_at() for the threat model and design rationale.
@@ -2532,7 +2439,7 @@ int do_rename_at(const char *old_path, const char *new_path)
 			errno = e;
 			return -1;
 		}
-		ret = renameat(old_dfd, old_bname, new_dfd, new_bname);
+		ret = guarded_renameat(old_dfd, old_bname, new_dfd, new_bname);
 		e = errno;
 		close(new_dfd);
 		close(old_dfd);
@@ -2625,7 +2532,7 @@ int do_rename_at(const char *old_path, const char *new_path)
 		new_bname = new_path;
 	}
 
-	ret = renameat(old_dfd, old_bname, new_dfd, new_bname);
+	ret = guarded_renameat(old_dfd, old_bname, new_dfd, new_bname);
 	e = errno;
 	if (new_owns)
 		close(new_dfd);
@@ -3350,6 +3257,74 @@ int do_open_nofollow(const char *pathname, int flags)
 
 	return fd;
 }
+
+#ifdef SUPPORT_STREAM_SOURCE
+static BOOL same_stream_inode(const STRUCT_STAT *a, const STRUCT_STAT *b)
+{
+	return a->st_dev == b->st_dev && a->st_ino == b->st_ino
+	    && (a->st_mode & S_IFMT) == (b->st_mode & S_IFMT);
+}
+
+/* Reopen the checked inode rather than resolving its name a second time. */
+int reopen_stream_file(int pin, STRUCT_STAT *st, int flags)
+{
+	char entry[32];
+	STRUCT_STAT opened;
+	struct statfs fs;
+	int dfd, fd = -1, saved_errno;
+
+	dfd = open("/proc/self/fd", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dfd < 0)
+		return -1;
+	if (fstatfs(dfd, &fs) < 0)
+		goto done;
+	if (fs.f_type != PROC_SUPER_MAGIC) {
+		errno = ENOTSUP;
+		goto done;
+	}
+	snprintf(entry, sizeof entry, "%d", pin);
+	if (fstatat(dfd, entry, &opened, 0) < 0)
+		goto done;
+	if (!same_stream_inode(st, &opened)) {
+		errno = ESTALE;
+		goto done;
+	}
+	fd = openat(dfd, entry, O_RDONLY | O_CLOEXEC | flags);
+	if (fd >= 0) {
+		int err = do_fstat(fd, &opened) < 0 ? errno : !same_stream_inode(st, &opened) ? ESTALE : 0;
+		if (err) {
+			close(fd);
+			fd = -1;
+			errno = err;
+		} else
+			*st = opened;
+	}
+  done:
+	saved_errno = errno;
+	close(dfd);
+	errno = saved_errno;
+	return fd;
+}
+
+int open_stream_basis(const char *path, STRUCT_STAT *st)
+{
+	int pin = do_open_nofollow(path, O_PATH | O_CLOEXEC);
+	int fd = -1, saved_errno;
+
+	if (pin < 0)
+		return -1;
+	if (do_fstat(pin, st) == 0) {
+		if (S_ISREG(st->st_mode))
+			fd = reopen_stream_file(pin, st, 0);
+		else
+			errno = EINVAL;
+	}
+	saved_errno = errno;
+	close(pin);
+	errno = saved_errno;
+	return fd;
+}
+#endif
 
 /*
   open a file relative to a base directory. The basedir can be NULL,
@@ -4400,11 +4375,12 @@ int open_sender_root_entry(int root_fd, const char *relpath, int flags)
  * is opened once and cached.
  *
  * file->basename is NOT assumed to equal `path`'s leaf (a temp file has a
- * different basename), so the caller derives the leaf from `path`. */
-int held_dfd_for(const char *path, const struct file_struct *file)
+ * different basename).  On success, optionally return the leaf of `path`. */
+int held_dfd_for(const char *path, const struct file_struct *file, const char **leaf)
 {
 	const char *slash, *dn;
 	size_t plen;
+	int fd;
 
 	if (!path || *path == '/')
 		return -1;
@@ -4413,7 +4389,10 @@ int held_dfd_for(const char *path, const struct file_struct *file)
 	plen = slash ? (size_t)(slash - path) : 0;
 	if (strlen(dn) != plen || memcmp(path, dn, plen) != 0)
 		return -1;
-	return get_dir_fd(file ? file->dirname : NULL);
+	fd = get_dir_fd(file ? file->dirname : NULL);
+	if (fd >= 0 && leaf)
+		*leaf = slash ? slash + 1 : path;
+	return fd;
 }
 
 /* No symlink means the receiver's checked directory also satisfies an
@@ -4425,7 +4404,7 @@ int held_plain_dfd_for(const char *path, const struct file_struct *file)
 
 	if (am_daemon || confine_root || strlen(path) >= MAXPATHLEN - 1)
 		return -1;
-	fd = held_dfd_for(path, file);
+	fd = held_dfd_for(path, file, NULL);
 	if (fd >= 0 && dpc_plain_depth == dpc_depth)
 		return fd;
 #else
@@ -4519,6 +4498,63 @@ int do_fchown(int fd, uid_t owner, gid_t group)
 	RETURN_ERROR_IF_RO_OR_LO;
 	return fchown(fd, owner, group);
 }
+
+#ifdef SUPPORT_FILEFLAGS
+int do_set_fileflags_fd(int fd, const STRUCT_STAT *expected, int nodump)
+{
+	STRUCT_STAT st;
+	unsigned long flags = nodump ? UF_NODUMP : 0;
+
+	if (dry_run) return 0;
+	RETURN_ERROR_IF_RO_OR_LO;
+	if (do_fstat(fd, &st) < 0)
+		return -1;
+	if (!(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
+	 || (expected && (st.st_dev != expected->st_dev || st.st_ino != expected->st_ino
+			  || ((st.st_mode ^ expected->st_mode) & S_IFMT)))) {
+		errno = ESTALE;
+		return -1;
+	}
+	if ((st.st_flags & UF_NODUMP) == flags)
+		return 0;
+	if (st.st_flags & PROTECTED_FILEFLAGS || (S_ISREG(st.st_mode) && st.st_nlink != 1)) {
+		errno = EPERM;
+		return -1;
+	}
+	/* The kernel replaces the flag word, so preserve all other observed bits. */
+	flags |= st.st_flags & ~(unsigned long)UF_NODUMP;
+	if (chflagsat(fd, "", flags, AT_EMPTY_PATH) < 0 || do_fstat(fd, &st) < 0)
+		return -1;
+	if ((st.st_flags & UF_NODUMP) != (flags & UF_NODUMP)) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	return 1;
+}
+
+int do_set_fileflags(const char *path, int dfd, const char *leaf,
+		     const STRUCT_STAT *expected, int nodump)
+{
+	int fd, ret, e;
+	int oflags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+
+	if (dry_run) return 0;
+	RETURN_ERROR_IF_RO_OR_LO;
+	if (S_ISDIR(expected->st_mode))
+		oflags |= O_DIRECTORY;
+	if (dfd >= 0)
+		fd = openat(dfd, leaf, oflags);
+	else
+		fd = secure_relative_open(NULL, path, oflags, 0);
+	if (fd < 0)
+		return -1;
+	ret = do_set_fileflags_fd(fd, expected, nodump);
+	e = errno;
+	close(fd);
+	errno = e;
+	return ret;
+}
+#endif
 
 #ifdef HAVE_FUTIMENS
 /* Set times on an already-open fd (the race-free counterpart for a pinned
@@ -4631,6 +4667,123 @@ int do_symlink_atfd(const char *lnk, int dfd, const char *name)
 #endif
 }
 
+#ifdef HAVE_NOFOLLOW_SOCKET_BIND
+static mode_t restrict_socket_umask(mode_t mask)
+{
+	mode_t saved = umask(ACCESSPERMS);
+	umask(saved | mask);
+	return saved;
+}
+
+#if !defined USE_SOCKET_BINDAT && defined HAVE_FCHDIR \
+ && defined HAVE_SIGPROCMASK && defined HAVE_WAITPID
+#define HAVE_SOCKET_BIND_CHILD 1
+/* Isolate fchdir() from the transfer process. Keep rsync's signal handlers
+ * out of the child and join it before the parent handles cancellation. */
+static int bind_socket_in_dir(int dfd, int sock, const struct sockaddr *addr,
+			      socklen_t len, mode_t mask)
+{
+	sigset_t blocked, saved;
+	int reply_fd[2], error;
+	pid_t pid;
+
+	if (sigfillset(&blocked) < 0 || sigprocmask(SIG_BLOCK, &blocked, &saved) < 0)
+		return -1;
+	if (pipe(reply_fd) < 0) {
+		error = errno;
+		goto restore_signals;
+	}
+	pid = fork();
+	if (pid == 0) {
+		close(reply_fd[0]);
+		restrict_socket_umask(mask);
+		error = fchdir(dfd) < 0 || bind(sock, addr, len) < 0 ? errno : 0;
+		_exit(write(reply_fd[1], &error, sizeof error) == (ssize_t)sizeof error ? 0 : 1);
+	}
+	error = errno;
+	close(reply_fd[1]);
+	if (pid > 0) {
+		int status;
+		pid_t waited;
+		do {
+			waited = waitpid(pid, &status, 0);
+		} while (waited < 0 && errno == EINTR);
+		if (waited < 0)
+			error = errno;
+		else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0
+		      || read(reply_fd[0], &error, sizeof error) != (ssize_t)sizeof error)
+			error = EIO;
+	}
+	close(reply_fd[0]);
+  restore_signals:
+	sigprocmask(SIG_SETMASK, &saved, NULL);
+	errno = error;
+	return error ? -1 : 0;
+}
+#endif
+
+static int create_socket_at(int dfd, const char *name, mode_t mode)
+{
+	struct sockaddr_un addr = { 0 };
+	const struct sockaddr *sa = (const struct sockaddr *)&addr;
+	size_t len;
+	socklen_t addrlen;
+	mode_t mask = ACCESSPERMS & ~mode;
+	int sock, ret, error;
+
+#if !defined USE_SOCKET_BINDAT && !defined HAVE_SOCKET_BIND_CHILD
+	if (dfd != AT_FDCWD) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+#endif
+	if (!*name || strchr(name, '/') || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	len = strlcpy(addr.sun_path, name, sizeof addr.sun_path);
+	if (len >= sizeof addr.sun_path) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	addr.sun_family = AF_UNIX;
+	addrlen = offsetof(struct sockaddr_un, sun_path) + len;
+#ifdef HAVE_SOCKADDR_UN_LEN
+	addr.sun_len = addrlen;
+#elif !defined RSYNC_TARGET_ILLUMOS
+	addrlen++;
+#endif
+	sock = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (sock < 0) {
+		if (errno == EAFNOSUPPORT || errno == EPROTONOSUPPORT)
+			errno = EOPNOTSUPP;
+		return -1;
+	}
+
+#ifdef HAVE_SOCKET_BIND_CHILD
+	if (dfd != AT_FDCWD) {
+		ret = bind_socket_in_dir(dfd, sock, sa, addrlen, mask);
+		error = errno;
+	} else
+#endif
+	{
+		/* Bind creates the node with these permissions. Do not unlink or
+		 * chmod a name that might belong to a different inode. */
+		mode_t saved = restrict_socket_umask(mask);
+#ifdef USE_SOCKET_BINDAT
+		ret = bindat(dfd, sock, sa, addrlen);
+#else
+		ret = bind(sock, sa, addrlen);
+#endif
+		error = errno;
+		umask(saved);
+	}
+	close(sock);
+	errno = error == EADDRINUSE ? EEXIST : error;
+	return ret;
+}
+#endif
+
 int do_mknod_atfd(int dfd, const char *name, mode_t mode, dev_t dev)
 {
 #ifdef AT_FDCWD
@@ -4659,10 +4812,19 @@ int do_mknod_atfd(int dfd, const char *name, mode_t mode, dev_t dev)
 		return mkfifoat(dfd, name, mode);
 #endif
 	if (S_ISSOCK(mode)) {
-		/* No dirfd-relative socket bind without /proc/self/fd; fail safe.
-		 * (The generator routes sockets to do_mknod_at(), not here.) */
+#ifdef HAVE_MKNODAT
+		/* Some kernels reject sockets or require mknod privileges even
+		 * though bind is available. Preserve other filesystem errors. */
+		if (errno != EINVAL && errno != EPERM && errno != ENOSYS
+		 && errno != ENOTSUP && errno != EOPNOTSUPP)
+			return -1;
+#endif
+#ifdef HAVE_NOFOLLOW_SOCKET_BIND
+		return create_socket_at(dfd, name, mode);
+#else
 		errno = EOPNOTSUPP;
 		return -1;
+#endif
 	}
 #ifdef HAVE_MKNODAT
 	return -1;	/* mknodat()'s errno (regular/device node) */
@@ -4685,7 +4847,7 @@ int do_rename_atfd(int old_dfd, const char *old_name, int new_dfd, const char *n
 #ifdef AT_FDCWD
 	if (dry_run) return 0;
 	RETURN_ERROR_IF_RO_OR_LO;
-	return renameat(old_dfd, old_name, new_dfd, new_name);
+	return guarded_renameat(old_dfd, old_name, new_dfd, new_name);
 #else
 	(void)old_dfd; (void)old_name; (void)new_dfd; (void)new_name;
 	errno = ENOSYS;

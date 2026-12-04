@@ -54,6 +54,7 @@ def no_tests(path):
 def workflow(selected, name):
     mapping = {
         'ci.yml': OUTPUTS,
+        'ci-pr.yml': OUTPUTS,
         'linux.yml': ('linux', 'diagnostics'),
         'bsd.yml': ('bsd', 'diagnostics'),
         'macos.yml': ('macos', 'diagnostics'),
@@ -106,6 +107,8 @@ def script(selected, name):
         enable(selected, 'linux', 'diagnostics')
     elif name == 'install-cygwin.ps1':
         enable(selected, 'other', 'diagnostics')
+    elif name == 'prepare-vm-host.sh':
+        enable(selected, 'bsd', 'other', 'diagnostics', 'interoperability')
     elif name == 'ubuntu-apt.sh':
         enable(selected, 'linux', 'bsd', 'other', 'android', 'archive', 'diagnostics', 'versions',
                'valgrind', 'interoperability', 'asan', 'coverage', 'static_analysis')
@@ -159,6 +162,8 @@ def select(paths):
             testsuite(selected, path)
         elif path.startswith('old_versions/'):
             enable(selected, 'versions', 'diagnostics')
+        elif path == '.github/actionlint.yaml':
+            enable(selected, 'diagnostics')
         elif parsed.parent == PurePosixPath('.github/workflows'):
             workflow(selected, parsed.name)
         elif parsed.parent == PurePosixPath('.github/scripts'):

@@ -47,6 +47,7 @@ extern int blocking_io;
 extern int always_checksum;
 extern int time_only;
 extern struct chmod_mode_struct *dest_chmod_modes;
+extern OFF_T file_transfer_budget;
 extern int remove_source_files;
 extern int output_needs_newline;
 extern int called_from_signal_handler;
@@ -76,6 +77,8 @@ extern size_t curr_dir_len;
 extern int module_id;
 extern int rsync_port;
 extern int whole_file;
+extern int stream_source;
+extern struct name_num_item *xfer_sum_nni;
 extern int read_batch;
 extern int write_batch;
 extern int batch_fd;
@@ -792,6 +795,11 @@ static char *get_local_name(struct file_list *flist, char *dest_path)
 	 * of a single non-directory or the user has requested one via a
 	 * destination path ending in a slash, create one and use mode 1. */
 	if (file_total > 1 || trailing_slash) {
+		if (stream_source) {
+			rprintf(FERROR, "--stream-source requires an existing destination directory: %s\n",
+				full_fname(dest_path));
+			exit_cleanup(RERR_FILESELECT);
+		}
 		if (trailing_slash)
 			*cp = '\0'; /* Lop off the final slash (if any). */
 
@@ -1365,6 +1373,10 @@ int client_run(int f_in, int f_out, pid_t pid, int argc, char *argv[])
 
 	io_set_sock_fds(f_in, f_out);
 	setup_protocol(f_out,f_in);
+	if (stream_source && xfer_sum_nni->num == CSUM_NONE) {
+		rprintf(FERROR, "--stream-source requires a transfer checksum\n");
+		exit_cleanup(RERR_SYNTAX);
+	}
 
 	/* We set our stderr file handle to blocking because ssh might have
 	 * set it to non-blocking.  This can be particularly troublesome if
@@ -1485,6 +1497,11 @@ static int start_client(int argc, char *argv[])
 	int ret;
 	pid_t pid;
 
+	if (stream_source && (!argv[0][0] || !argv[1][0])) {
+		rprintf(FERROR, "--stream-source requires non-empty source and destination arguments\n");
+		exit_cleanup(RERR_SYNTAX);
+	}
+
 	if (!read_batch) { /* for read_batch, NO source is specified */
 		char *path = check_for_hostspec(argv[0], &shell_machine, &rsync_port);
 		if (path) { /* source is remote */
@@ -1559,6 +1576,16 @@ static int start_client(int argc, char *argv[])
 		rsync_port = 0;
 	}
 
+	if (stream_source && (!local_server || !am_sender)) {
+		rprintf(FERROR, "--stream-source requires a local source and destination\n");
+		exit_cleanup(RERR_SYNTAX);
+	}
+
+	if (preserve_fileflags && (!local_server || list_only)) {
+		rprintf(FERROR, "--fileflags is only supported for local transfers\n");
+		exit_cleanup(RERR_SYNTAX);
+	}
+
 	if (placement_log && am_sender && !local_server) {
 		rprintf(FERROR, "--placement-log requires a local receiver\n");
 		exit_cleanup(RERR_SYNTAX);
@@ -1573,6 +1600,10 @@ static int start_client(int argc, char *argv[])
 	if (local_server) {
 		old_style_args = 2;
 		trust_sender_args = trust_sender_filter = 1;
+	}
+	if (file_transfer_budget >= 0 && !local_server) {
+		rprintf(FERROR, "--file-transfer-budget requires a local copy\n");
+		exit_cleanup(RERR_SYNTAX);
 	}
 	if (time_only && am_sender && !local_server) {
 		rprintf(FERROR, "--time-only requires a local receiver or a remote source\n");

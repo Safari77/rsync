@@ -575,11 +575,15 @@ has its own detailed description later in this manpage.
 --chmod-dest=CHMOD       set backup permissions with --fake-super
 --acls, -A               preserve ACLs (implies --perms)
 --xattrs, -X             preserve extended attributes
+--fileflags              preserve FreeBSD nodump flags in local transfers
 --owner, -o              preserve owner (super-user only)
 --group, -g              preserve group
 --devices                preserve device files (super-user only)
 --copy-devices           copy device contents as a regular file
 --write-devices          write to devices as files (implies --inplace)
+--stream-source          copy a local FIFO as a regular file on Linux
+--stream-size=SIZE       exact byte count expected from the FIFO
+--stream-timeout=SECONDS maximum wait for FIFO data or EOF
 --specials               preserve special files
 --drop-D                 receiver refuses to create devices/specials
 -D                       same as --devices --specials
@@ -619,6 +623,7 @@ has its own detailed description later in this manpage.
 --force                  force deletion of directories even if not empty
 --max-delete=NUM         don't delete more than NUM files
 --max-size=SIZE          don't transfer any file larger than SIZE
+--file-transfer-budget=SIZE  limit total admitted regular-file length
 --min-size=SIZE          don't transfer any file smaller than SIZE
 --max-alloc=SIZE         change a limit relating to memory alloc
 --partial                keep partially transferred files
@@ -992,7 +997,7 @@ sign) if you want the local shell to expand it.
     This is equivalent to `-rlptgoD`.  It is a quick way of saying you want
     recursion and want to preserve almost everything.  Be aware that it does
     **not** include preserving ACLs (`-A`), xattrs (`-X`), atimes (`-U`),
-    crtimes (`-N`), nor the finding and preserving of hardlinks (`-H`).
+    creation times (`-N`), [`--fileflags`](#opt) or hard links (`-H`).
 
     The only exception to the above equivalence is when [`--files-from`](#opt)
     is specified, in which case [`-r`](#opt) is not implied.
@@ -1764,6 +1769,26 @@ sign) if you want the local shell to expand it.
     those used by [`--fake-super`](#opt)) unless you repeat the option (e.g. `-XX`).
     This "copy all xattrs" mode cannot be used with [`--fake-super`](#opt).
 
+0.  `--fileflags`
+
+    Preserve the native FreeBSD `nodump` flag (`UF_NODUMP`) on regular files
+    and directories. Other source flags are ignored. A flag-only update keeps
+    other destination flags in place and refuses to change `nodump` on a
+    protected object or a regular file with multiple hard links. Replacement
+    files receive `nodump` before installation. A failed flag write prevents
+    installation of that regular file. An existing entry of a different type
+    is not removed to make way for a regular file or directory. A dry run
+    reports differences without changing flags.
+
+    This option requires a FreeBSD build with descriptor-based file flag
+    support and a local transfer. Other builds, remote peers and batch modes
+    do not support it. The option cannot be combined with `--backup`,
+    `--backup-dir`, `--inplace`, `--append`, `--append-verify`, `--partial`,
+    `--partial-dir`, `--delay-updates`, `--temp-dir`, `--compare-dest`,
+    `--copy-dest`, `--link-dest`, `--hard-links`, `--fake-super`,
+    `--copy-devices`, `--write-devices`, `--keep-dirlinks`, `--insecure-links`
+    or `--remote-option`. Disable it with `--no-fileflags`.
+
 0.  `--chmod=CHMOD`
 
     This option tells rsync to apply one or more comma-separated "chmod" modes
@@ -1868,6 +1893,10 @@ sign) if you want the local shell to expand it.
     privileges.  Use [`--drop-D`](#opt) to make the receiving rsync refuse to
     create them regardless of what the transfer requested.
 
+    A native socket is recreated as a filesystem entry. This does not restore
+    the running service or its connections. When receiver confinement applies,
+    a receiver that cannot safely create a nested socket skips it with a warning.
+
     By default, rsync generates a "non-regular file" warning for each special
     file encountered when this option is not set.  You can silence the warning
     by specifying [`--info=nonreg0`](#opt).
@@ -1926,6 +1955,53 @@ sign) if you want the local shell to expand it.
     receiving side of the transfer, especially when running rsync as root.
 
     This option is refused by default by an rsync daemon.
+
+0.  `--stream-source`
+
+    Read one explicit local named pipe (FIFO) into a regular file. This option
+    requires a supported Linux build with access to `/proc/self/fd` and uses
+    protocol 31 or newer between the local processes. Remote transfers and
+    symbolic links to the FIFO are not supported.
+
+    The sender reads the FIFO once using a bounded memory window. It does not
+    spool input to disk. [`--no-whole-file`](#opt) enables delta matching
+    against a readable regular destination file. A matching size and timestamp
+    never skip the transfer. Use one producer and no other readers for the
+    FIFO. Producers must close the writing end to signal EOF.
+
+    The destination file must be absent or regular. If its argument names a
+    directory, the directory must already exist. Rsync receives into a
+    temporary file in the destination directory and renames it into place
+    only after exact input length, EOF, transfer checksum verification and
+    successful application of requested file attributes.
+    Extra data, premature EOF and FIFO timeouts leave any existing destination
+    file in place. A verification failure is not retried. Rsync does not check
+    the producer's exit status.
+
+    In-place and append updates, partial retention, delayed updates, an
+    alternate temporary directory, backups, deletions and batch transfers
+    are not supported. This mode refuses disabling the transfer checksum with
+    [`--checksum-choice=none`](#opt). It also refuses active filters, options that skip
+    transfers, dry runs, listing, alternate basis paths, relative layouts,
+    source lists, remote options, identity changes, ACLs and extended
+    attributes. Set-user-ID, set-group-ID and sticky bits are not copied.
+
+0.  `--stream-size=SIZE`
+
+    Require exactly `SIZE` bytes from the FIFO when using
+    [`--stream-source`](#opt). This option is mandatory in that mode. It
+    accepts the units described in [`--max-size`](#opt). A size of 0 still
+    requires a writer to open the FIFO and close it without writing data.
+    Rsync attempts to read one byte past this length to detect excess input.
+
+0.  `--stream-timeout=SECONDS`
+
+    Bound each wait for data or EOF from the FIFO when using
+    [`--stream-source`](#opt). This includes waiting for the first writer
+    and waiting for EOF after the declared byte count. The value must be an
+    integer from 1 to 2147483. The default is 30 seconds. This option does not bound
+    the total duration of the local copy and cannot be combined with
+    [`--timeout`](#opt), [`--stop-after`](#opt) or [`--stop-at`](#opt).
 
 0.  `--times`, `-t`
 
@@ -2445,6 +2521,28 @@ sign) if you want the local shell to expand it.
     Examples: `--max-size=1.5mb-1` is 1499999 bytes, and `--max-size=2g+1` is
     2147483649 bytes.
 
+0.  `--file-transfer-budget=SIZE`
+
+    Limit the sum of the full lengths of regular files admitted for data
+    transfer in a local copy. The size syntax is the same as for
+    [`--max-size`](#opt). This counts logical file lengths, not socket
+    traffic, bytes written or unmatched delta data. Unchanged files do
+    not count and a retry of an admitted file is not charged again.
+
+    Files that fit exactly are admitted. A zero budget can admit empty
+    files. At the first file that does not fit, rsync leaves that entry
+    alone, stops scheduling new entries and gives exit status 23 after
+    handling work already admitted. Directories entered before refusal
+    still receive their final metadata. Later directories are not created
+    or replaced. Directory or metadata changes already made are not rolled back.
+    A dry run applies the same budget to its proposed file transfers.
+    Admission is accounted for even if a file later fails to transfer.
+
+    Use ordinary temporary-file transfers. This option does not combine
+    with deletion, backups, in-place writes, partial retention, alternate
+    temporary directories or basis directories, fuzzy matching, copying
+    devices, preserving hard links, FIFO streaming, batch mode or remote options.
+
 0.  `--min-size=SIZE`
 
     This tells rsync to avoid transferring any file that is smaller than the
@@ -2788,10 +2886,10 @@ sign) if you want the local shell to expand it.
     the file.  In both cases, if the
     [`-r`](#opt) option was enabled, that directory's entire hierarchy would also be
     transferred (keep in mind that [`-r`](#opt) needs to be specified
-    explicitly with `--files-from`, since it is not implied by [`-a`](#opt).
-    Also note that the effect of the (enabled by default) [`-r`](#opt) option
-    is to duplicate only the path info that is read from the file -- it does
-    not force the duplication of the source-spec path (/usr in this case).
+    explicitly with `--files-from` because [`-a`](#opt) does not imply it).
+    The [`--relative`](#opt) (`-R`) option, implied by `--files-from`, preserves
+    the path from each list entry in the destination. It does not prepend the
+    source directory path (`/usr` in this example).
 
     In addition, the `--files-from` file can be read from the remote host
     instead of the local host if you specify a "host:" in front of the file
@@ -3634,6 +3732,8 @@ sign) if you want the local shell to expand it.
       changed value.  Note that if you are sending files to an rsync prior to
       3.0.1 (April 2008), this change flag will be present only for checksum-differing
       regular files.
+      In a local [`--fileflags`](#opt) transfer, `c` also reports a `nodump`
+      difference on a regular file or directory.
     - A `s` means the size of a regular file is different and will be updated
       by the file transfer.
     - A `t` means the modification time is different and is being updated to
@@ -4103,8 +4203,26 @@ sign) if you want the local shell to expand it.
     cases the estimate keeps files that needed no transfer. The percentage
     can finish below 100% or exceed it after a retry.
 
-    The time field estimates time remaining during the transfer and shows
-    elapsed time in the final summary.
+    The time field estimates how long the remaining data transfer will take.
+    This also applies to intermediate updates with an `xfr#` suffix. In rsync
+    3.5.2, those updates showed elapsed progress time.
+
+    The estimate can change as rsync discovers more files and does not predict
+    when the process will exit. The display uses `??:??:??` when the
+    calculated time is negative or exceeds 9,999 hours. It also uses this
+    value for an ETA when data remains and the measured rate is zero.
+
+    When the transfer loop finishes, rsync prints a final progress row
+    before it exits. Its time field shows elapsed progress time rather than
+    the total runtime of the process. For example:
+
+    >     1,238,099B 100%    150KB/s    0:00:08 (xfr#5, to-chk=0/396)
+
+    Nothing in the row identifies it as final. Even `to-chk=0/N` can appear
+    on an intermediate update. After a successful run that displayed
+    progress, the last progress row is the elapsed one. A failed or
+    interrupted run can end without it. Use the exit status to determine
+    success and measure the total process runtime separately.
 
     Finally, you can get an instant progress report by sending rsync a signal
     of either SIGINFO or SIGVTALRM.  On BSD systems, a SIGINFO is generated by

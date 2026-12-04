@@ -2,6 +2,10 @@
 
 ## Enhancements
 
+- Add local FIFO transfers on supported Linux builds with `--stream-source`.
+  Require an exact byte count and EOF before replacing a regular destination.
+- Add `--fileflags` to preserve the native `nodump` flag on regular files and
+  directories in local FreeBSD transfers.
 - Accept `TCP_CONGESTION=NAME` in socket options on supported Linux builds.
   Distinguish unknown names, unavailable options and malformed values.
 - Add `--placement-log` for local receivers to record verified regular files
@@ -23,11 +27,18 @@
   verified sender root. Avoid a redundant directory probe for sender file
   reads. Set close-on-exec at open time where supported.
 - Avoid redundant stats when creating children of a fresh receiver directory.
+- Keep the `--info=progress2` time field as an estimate on intermediate rows
+  with an `xfr#` suffix. Earlier releases showed elapsed progress time on
+  those rows. Now only the final progress row shows elapsed progress time.
+  An ETA with data left to transfer and a zero measured rate is shown as
+  `??:??:??`. The time field's format is unchanged.
 - Without incremental recursion (for example with `--no-inc-recursive`), the
   `--info=progress2` percentage and time remaining leave out files that
   needed no transfer once the transfer has passed them. Pushes with `--iconv`
   retain the previous estimate because filename conversion can change the
   check order. The file list, the transfer and `--stats` are unchanged.
+- Add `--file-transfer-budget` to bound the logical size of regular files
+  admitted for transfer in a local copy.
 - Try an exact `--link-dest` match without a destination stat in new
   incremental directories. Use the normal lookup path if the link fails.
 - Keep the checked root of a single absolute alternate destination open
@@ -48,6 +59,8 @@
 
 ## Bug fixes
 
+- Restore nested Unix sockets under `--specials` on platforms where rsync can
+  bind through a checked destination directory descriptor.
 - Fixed `-X` transfers of user xattrs on NetBSD by using the native BSD
   extended attribute interface. Retain the requested modification time when
   writing fake-super metadata. Refuse to grow an existing xattr on NetBSD
@@ -66,6 +79,7 @@
   write, copy xattrs or close.
 - Send keepalives during file-list checksumming on multiplexed streams.
   Client uploads using protocols below 30 cannot send these keepalives.
+- Align names in daemon module listings where the padding fits the line limit.
 
 ## 3.5 maintenance line
 
@@ -74,6 +88,8 @@ in the [stable/3.5 NEWS](https://github.com/RsyncProject/rsync/blob/stable/3.5/N
 
 ### Pending 3.5.3 backports
 
+- Preserve the existing destination prefix during sparse resumes with
+  `--append` or `--append-verify`.
 - Reduce repeated basis-directory traversal in non-daemon `--link-dest`
   transfers (#1180).
 - Fix locale-dependent option and daemon keyword matching and parse fractional
@@ -633,10 +649,9 @@ under `--fake-super` too (previously it fell back to a path-based set for a
   destination into a symlink.  `--insecure-links` restores the unconditional
   follow.
 
-- On platforms without a race-safe way to create a unix socket in a subdirectory
-  (the BSDs, macOS, Solaris, which lack `bindat()`), a nested socket transferred
-  under `--specials` is skipped with a warning instead of failing the whole
-  transfer.  Top-level sockets are unaffected.
+- Builds without confined socket creation skip nested Unix sockets transferred
+  under `--specials` with a warning instead of failing the whole transfer.
+  Top-level sockets are unaffected.
 
 - `proxy protocol = true` with no `proxy protocol hosts` rejects all connections
   (fail-closed); the daemon now warns about this at startup.

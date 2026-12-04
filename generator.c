@@ -78,6 +78,7 @@ extern int ignore_times;
 extern int size_only;
 extern int time_only;
 extern OFF_T max_size;
+extern OFF_T file_transfer_budget;
 extern OFF_T min_size;
 extern int io_error;
 extern int flist_eof;
@@ -93,6 +94,7 @@ extern int alt_dest_type;
 extern int per_dir_basis;
 extern int per_dir_basis_root_fd;
 extern int whole_file;
+extern int stream_source;
 extern int list_only;
 extern int read_batch;
 extern int write_batch;
@@ -586,6 +588,11 @@ void itemize(const char *fnamecmp, struct file_struct *file, int ndx, int statre
 
 		if (S_ISREG(file->mode) && F_LENGTH(file) != sxp->st.st_size)
 			iflags |= ITEM_REPORT_SIZE;
+#ifdef SUPPORT_FILEFLAGS
+		if (nodump_ndx && (S_ISREG(file->mode) || S_ISDIR(file->mode))
+		 && F_NODUMP(file) != ((sxp->st.st_flags & UF_NODUMP) != 0))
+			iflags |= ITEM_REPORT_CHANGE;
+#endif
 		if (file->flags & FLAG_TIME_FAILED) { /* symlinks only */
 			if (iflags & ITEM_LOCAL_CHANGE)
 				iflags |= symlink_timeset_failed_flags;
@@ -1694,22 +1701,20 @@ static int gen_entry_stat(const char *fname, struct file_struct *file,
 			  STRUCT_STAT *stp, int follow_dirlinks)
 {
 	int dfd;
+	const char *leaf;
 	/* link_stat_at folds in no fake-super xattr, so only use it when
 	 * am_root >= 0 (where link_stat's get_stat_xattr is a no-op anyway). */
-	if (am_root >= 0 && (dfd = held_dfd_for(fname, file)) >= 0) {
-		const char *slash = strrchr(fname, '/');
-		return link_stat_at(dfd, slash ? slash + 1 : fname, stp, follow_dirlinks);
-	}
+	if (am_root >= 0 && (dfd = held_dfd_for(fname, file, &leaf)) >= 0)
+		return link_stat_at(dfd, leaf, stp, follow_dirlinks);
 	return link_stat(fname, stp, follow_dirlinks);
 }
 
 static int gen_entry_mkdir(char *fname, struct file_struct *file, mode_t mode)
 {
-	int dfd = held_dfd_for(fname, file);
-	if (dfd >= 0) {
-		const char *slash = strrchr(fname, '/');
-		return do_mkdir_atfd(dfd, slash ? slash + 1 : fname, mode);
-	}
+	const char *leaf;
+	int dfd = held_dfd_for(fname, file, &leaf);
+	if (dfd >= 0)
+		return do_mkdir_atfd(dfd, leaf, mode);
 	return do_mkdir_at(fname, mode);
 }
 
@@ -1744,20 +1749,19 @@ static BOOL can_try_fresh_basis_link(struct file_struct *file)
 
 static int gen_entry_chmod(const char *fname, struct file_struct *file, mode_t mode)
 {
-	int dfd = held_dfd_for(fname, file);
-	if (dfd >= 0) {
-		const char *slash = strrchr(fname, '/');
-		return do_chmod_atfd(dfd, slash ? slash + 1 : fname, mode);
-	}
+	const char *leaf;
+	int dfd = held_dfd_for(fname, file, &leaf);
+	if (dfd >= 0)
+		return do_chmod_atfd(dfd, leaf, mode);
 	return do_chmod_at(fname, mode);
 }
 
 static void gen_entry_set_times(const char *fname, struct file_struct *file, STRUCT_STAT *stp)
 {
-	int dfd = held_dfd_for(fname, file);
+	const char *leaf;
+	int dfd = held_dfd_for(fname, file, &leaf);
 	if (dfd >= 0) {
-		const char *slash = strrchr(fname, '/');
-		if (set_times_at(dfd, slash ? slash + 1 : fname, stp) != -2)
+		if (set_times_at(dfd, leaf, stp) != -2)
 			return;	/* handled (success or error) by the at-on-dfd tier */
 	}
 	set_times(fname, stp);
@@ -1765,11 +1769,10 @@ static void gen_entry_set_times(const char *fname, struct file_struct *file, STR
 
 static int gen_entry_symlink(const char *slnk, const char *path, struct file_struct *file)
 {
-	int dfd = held_dfd_for(path, file);
-	if (dfd >= 0) {
-		const char *slash = strrchr(path, '/');
-		return do_symlink_atfd(slnk, dfd, slash ? slash + 1 : path);
-	}
+	const char *leaf;
+	int dfd = held_dfd_for(path, file, &leaf);
+	if (dfd >= 0)
+		return do_symlink_atfd(slnk, dfd, leaf);
 	return do_symlink_at(slnk, path);
 }
 
@@ -1804,10 +1807,10 @@ static int no_atfd_mknod_primitive(mode_t mode)
 static int gen_entry_mknod(const char *path, struct file_struct *file, mode_t mode, dev_t rdev)
 {
 	int dfd;
-	/* do_mknod_atfd can't create a socket (no portable bindat); fall back. */
-	if (!S_ISSOCK(mode) && (dfd = held_dfd_for(path, file)) >= 0) {
-		const char *slash = strrchr(path, '/');
-		int ret = do_mknod_atfd(dfd, slash ? slash + 1 : path, mode, rdev);
+	const char *leaf;
+	/* Let the path wrapper select the socket backend for this parent. */
+	if (!S_ISSOCK(mode) && (dfd = held_dfd_for(path, file, &leaf)) >= 0) {
+		int ret = do_mknod_atfd(dfd, leaf, mode, rdev);
 		/* Fall through to the unconfined path-based create only where this
 		 * build compiled no fd-relative primitive for this kind of node --
 		 * SECURITY.md's rule for a platform that cannot be secure at all.
@@ -1823,11 +1826,10 @@ static int gen_entry_mknod(const char *path, struct file_struct *file, mode_t mo
 
 static int gen_entry_unlink(const char *path, struct file_struct *file)
 {
-	int dfd = held_dfd_for(path, file);
-	if (dfd >= 0) {
-		const char *slash = strrchr(path, '/');
-		return do_unlink_atfd(dfd, slash ? slash + 1 : path, 0);
-	}
+	const char *leaf;
+	int dfd = held_dfd_for(path, file, &leaf);
+	if (dfd >= 0)
+		return do_unlink_atfd(dfd, leaf, 0);
 	return do_unlink_at(path);
 }
 
@@ -1836,13 +1838,11 @@ static int gen_entry_unlink(const char *path, struct file_struct *file)
  * single renameat() within it, else fall back to the full-path wrapper. */
 static int gen_entry_rename(const char *opath, const char *npath, struct file_struct *file)
 {
-	int odfd = held_dfd_for(opath, file);
-	int ndfd = held_dfd_for(npath, file);
-	if (odfd >= 0 && ndfd >= 0) {
-		const char *os = strrchr(opath, '/');
-		const char *ns = strrchr(npath, '/');
-		return do_rename_atfd(odfd, os ? os + 1 : opath, ndfd, ns ? ns + 1 : npath);
-	}
+	const char *oleaf, *nleaf;
+	int odfd = held_dfd_for(opath, file, &oleaf);
+	int ndfd = held_dfd_for(npath, file, &nleaf);
+	if (odfd >= 0 && ndfd >= 0)
+		return do_rename_atfd(odfd, oleaf, ndfd, nleaf);
 	return do_rename_at(opath, npath);
 }
 
@@ -1855,11 +1855,11 @@ static int gen_entry_rename(const char *opath, const char *npath, struct file_st
  * set_file_attrs' held-fd handling). */
 static int gen_entry_copy_xattrs(const char *src, const char *fname, struct file_struct *file)
 {
-	int dfd = held_dfd_for(fname, file);
+	const char *leaf;
+	int dfd = held_dfd_for(fname, file, &leaf);
 	int xfd = -1, sfd = -1, ret;
 	if (dfd >= 0) {
-		const char *slash = strrchr(fname, '/');
-		xfd = openat(dfd, slash ? slash + 1 : fname,
+		xfd = openat(dfd, leaf,
 			     O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
 		if (xfd < 0) {
 			/* We hold a confined parent dirfd but couldn't pin the
@@ -1938,6 +1938,26 @@ static int gen_entry_copy_xattrs(const char *src, const char *fname, struct file
 }
 #endif
 
+static BOOL budget_refused, budget_redo;
+
+static BOOL admit_file(const char *fname, const struct file_struct *file, BOOL charge)
+{
+	OFF_T length;
+
+	if (file_transfer_budget < 0 || budget_redo)
+		return True;
+	length = F_LENGTH(file);
+	if (length < 0 || length > file_transfer_budget) {
+		rprintf(FERROR_XFER, "file transfer budget cannot admit %s; no further files will be scheduled\n",
+			full_fname(fname));
+		budget_refused = True;
+		return False;
+	}
+	if (charge)
+		file_transfer_budget -= length;
+	return True;
+}
+
 static void recv_generator(char *fname, struct file_struct *file, int ndx,
 			   int itemizing, enum logcode code, int f_out, BOOL replacing_hlink)
 {
@@ -1972,6 +1992,14 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 #ifndef SUPPORT_HARD_LINKS
 	(void)replacing_hlink;
 #endif
+	/* A budgeted copy must not create a child before entering it. */
+	if (file_transfer_budget >= 0 && is_dir < 0)
+		return;
+	if (budget_refused && !budget_redo) {
+		if (is_dir)
+			file->flags |= FLAG_MISSING_DIR;
+		return;
+	}
 
 	if (DEBUG_GTE(GENR, 1))
 		rprintf(FINFO, "recv_generator(%s,%d)\n", fname, ndx);
@@ -2200,6 +2228,13 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 		mode_t added_perms;
 		if (!implied_dirs && file->flags & FLAG_IMPLIED_DIR)
 			goto cleanup;
+		if (preserve_fileflags && statret == 0 && stype != FT_DIR) {
+			if (is_dir < 0)
+				goto cleanup;
+			rprintf(FERROR_XFER, "--fileflags refuses to replace a non-directory with %s\n",
+				full_fname(fname));
+			goto skipping_dir_contents;
+		}
 		if (am_root < 0) {
 			/* For --fake-super, the dir must be usable by the copying
 			 * user, just like it would be for root. */
@@ -2207,13 +2242,16 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 		} else
 			added_perms = 0;
 		if (is_dir < 0) {
-			if (!preserve_mtimes || omit_dir_times)
+			int parent_ndx = cur_flist->parent_ndx;
+			BOOL parent_write_tweaked = delete_during != 2
+			    && parent_ndx >= 0 && parent_ndx < dir_flist->used
+			    && (dir_flist->files[parent_ndx]->flags & FLAG_DIR_WRITE_TWEAKED);
+
+			if (!need_retouch_dir_times && !parent_write_tweaked)
 				goto cleanup;
-			/* In inc_recurse mode we want to make sure any missing
-			 * directories get created while we're still processing
-			 * the parent dir (which allows us to touch the parent
-			 * dir's mtime right away).  We will handle the dir in
-			 * full later (right before we handle its contents). */
+			/* Create missing children before we restore the parent's
+			 * mtime or remove its temporary write permission. We will
+			 * handle the dir in full later, with its own contents. */
 			if (statret == 0
 			 && (stype == FT_DIR
 			  || delete_item(fname, sx.st.st_mode, del_opts | DEL_FOR_DIR) != 0))
@@ -2281,7 +2319,8 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 		if (preserve_xattrs && statret == 1)
 			gen_entry_copy_xattrs(fnamecmpbuf, fname, file);
 #endif
-		if (set_file_attrs(fname, file, real_ret ? NULL : &real_sx, NULL, 0)
+		if (set_file_attrs(fname, file, real_ret ? NULL : &real_sx, NULL,
+				   preserve_fileflags ? ATTRS_SET_FILEFLAGS : 0)
 		 && INFO_GTE(NAME, 1) && code != FNONE && f_out != -1)
 			rprintf(code, "%s/\n", fname);
 
@@ -2296,7 +2335,8 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 				rsyserr(FERROR_XFER, errno,
 					"failed to modify permissions on %s",
 					full_fname(fname));
-			}
+			} else if (!(file->mode & S_IWUSR))
+				file->flags |= FLAG_DIR_WRITE_TWEAKED;
 			need_retouch_dir_perms = 1;
 		}
 #endif
@@ -2536,26 +2576,40 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 		goto cleanup;
 	}
 
-	fnamecmp_type = FNAMECMP_FNAME;
+  fnamecmp_type = FNAMECMP_FNAME;
 
-	if (statret == 0 && !(stype == FT_REG || (write_devices && stype == FT_DEVICE))) {
-		if (delete_item(fname, sx.st.st_mode, del_opts | DEL_FOR_FILE) != 0)
-			goto cleanup;
-		statret = -1;
-		stat_errno = ENOENT;
-	} else if (per_dir_basis && statret != 0 && stat_errno == ENOENT) {
-		int j = try_per_dir_bases(file, fname, ndx, fnamecmpbuf, &sx, &fd, itemizing);
-		if (j == -2)
-			goto cleanup;
-		if (j >= 0) {
-			fnamecmp = fnamecmpbuf;
-			fnamecmp_type = j;
-			statret = 0;
-		}
-	}
+  if (statret == 0 && !(stype == FT_REG || (write_devices && stype == FT_DEVICE))) {
+      if (stream_source) {
+          rprintf(FERROR, "--stream-source will not replace a non-regular destination: %s\n",
+              full_fname(fname));
+          exit_cleanup(RERR_FILEIO);
+      }
+      /* Do not remove the old entry before the receiver can set the staged flags. */
+      if (preserve_fileflags) {
+          rprintf(FERROR_XFER, "--fileflags refuses to replace a non-regular file with %s\n",
+              full_fname(fname));
+          goto cleanup;
+      }
+      /* Refusal must leave the original destination entry in place. */
+      if (!admit_file(fname, file, False))
+          goto cleanup;
+      if (delete_item(fname, sx.st.st_mode, del_opts | DEL_FOR_FILE) != 0)
+          goto cleanup;
+      statret = -1;
+      stat_errno = ENOENT;
+  } else if (per_dir_basis && statret != 0 && stat_errno == ENOENT) {
+      int j = try_per_dir_bases(file, fname, ndx, fnamecmpbuf, &sx, &fd, itemizing);
+      if (j == -2)
+          goto cleanup;
+      if (j >= 0) {
+          fnamecmp = fnamecmpbuf;
+          fnamecmp_type = j;
+          statret = 0;
+      }
+  }
 
-	/* An existing destination's timestamp takes precedence over alternate
-	 * bases. A missing destination must still use the normal basis check. */
+  /* An existing destination's timestamp takes precedence over alternate
+   * bases. A missing destination must still use the normal basis check. */
 	dest_checks_match = time_only && statret == 0 && stype == FT_REG
 	    && destination_quick_check_ok(fname, file, &sx.st, FNAMECMP_FNAME);
 	if (!per_dir_basis && !dest_checks_match && fresh_link != FRESH_LINK_NO_BASIS && basis_dir[0] != NULL
@@ -2629,6 +2683,8 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 			goto notify_others;
 		rsyserr(FERROR_XFER, stat_errno, "recv_generator: failed to stat %s",
 			full_fname(fname));
+		if (stream_source)
+			exit_cleanup(RERR_FILEIO);
 		goto cleanup;
 	}
 
@@ -2652,7 +2708,9 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 			operator_path_resolve = 0;
 			handle_partial_dir(partialptr, PDIR_DELETE);
 		}
-		set_file_attrs(fname, file, &sx, NULL, maybe_ATTRS_REPORT | maybe_ATTRS_ACCURATE_TIME);
+		if (set_file_attrs(fname, file, &sx, NULL, maybe_ATTRS_REPORT | maybe_ATTRS_ACCURATE_TIME
+				   | (preserve_fileflags ? ATTRS_SET_FILEFLAGS | ATTRS_REQUIRE_SUCCESS : 0)) < 0)
+			goto cleanup;
 		if (itemizing)
 			itemize(fnamecmp, file, ndx, statret, &sx, 0, 0, NULL);
 #ifdef SUPPORT_HARD_LINKS
@@ -2707,6 +2765,15 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 	}
 
 	/* open the file */
+#ifdef SUPPORT_STREAM_SOURCE
+	if (stream_source) {
+		fd = open_stream_basis(fnamecmp, &sx.st);
+		if (fd < 0) {
+			rsyserr(FERROR, errno, "cannot open regular FIFO transfer basis %s", full_fname(fnamecmp));
+			exit_cleanup(RERR_FILEIO);
+		}
+	} else
+#endif
 	if (fd < 0 && (fd = do_open_checklinks(fnamecmp)) < 0) {
 		rsyserr(FERROR, errno, "failed to open %s, continuing",
 			full_fname(fnamecmp));
@@ -2754,6 +2821,8 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 		rprintf(FINFO, "generating and sending sums for %d\n", ndx);
 
   notify_others:
+	if (!admit_file(fname, file, True))
+		goto cleanup;
 	if (remove_source_files && !delay_updates && !phase && !dry_run)
 		increment_active_files(ndx, itemizing, code);
 	if (inc_recurse && (!dry_run || write_batch < 0))
@@ -2873,13 +2942,8 @@ int atomic_create(struct file_struct *file, char *fname, const char *slnk, const
 	} else {
 		if (gen_entry_mknod(create_name, file, file->mode, rdev) < 0) {
 			int e = errno;
-			/* A nested socket can't be created race-safely where there is no
-			 * bindat() (the BSDs, macOS, Solaris): syscall.c returns EOPNOTSUPP
-			 * rather than re-resolving an unsafe parent.  A socket inode is only
-			 * a placeholder -- a live socket isn't usefully transferred -- so
-			 * skip it with a warning instead of failing the whole transfer
-			 * (got_xfer_error -> exit 23).  Top-level sockets still create via
-			 * the path-based bind() fallback. */
+			/* A socket inode is only a placeholder. If the platform cannot
+			 * create one safely, warn without failing other files. */
 			if (S_ISSOCK(file->mode) && (e == EOPNOTSUPP || e == ENOSYS)) {
 				rprintf(FWARNING, "skipping socket (creation unsupported here): %s\n",
 					full_fname(create_name));
@@ -2941,6 +3005,12 @@ static void handle_skipped_hlink(struct file_struct *file, int itemizing,
 		save_flist->in_progress--;
 }
 #endif
+
+static BOOL defer_dir_touch_up(void)
+{
+	/* Keep parents writable until later admitted children can be created. */
+	return delete_during == 2 || file_transfer_budget >= 0;
+}
 
 static void touch_up_dirs(struct file_list *flist, int ndx)
 {
@@ -3049,7 +3119,9 @@ void check_for_finished_files(int itemizing, enum logcode code, int check_redo)
 				strlcpy(fbuf, solo_file, sizeof fbuf);
 			else
 				f_name(file, fbuf);
+			budget_redo = True;
 			recv_generator(fbuf, file, ndx, itemizing, code, sock_f_out, False);
+			budget_redo = False;
 			cur_flist->to_redo--;
 
 			cur_flist = flist;
@@ -3083,10 +3155,8 @@ void check_for_finished_files(int itemizing, enum logcode code, int check_redo)
 			maybe_flush_socket(!flist_eof && file_total - old_total < MIN_FILECNT_LOOKAHEAD/2);
 		}
 
-		if (delete_during == 2 || !dir_tweaking) {
-			/* Skip directory touch-up. */
-		} else if (first_flist->parent_ndx >= 0
-			&& first_flist->parent_ndx < dir_flist->used)
+		if (!defer_dir_touch_up() && dir_tweaking && first_flist->parent_ndx >= 0
+		 && first_flist->parent_ndx < dir_flist->used)
 			touch_up_dirs(dir_flist, first_flist->parent_ndx);
 
 		flist_free(first_flist); /* updates first_flist */
@@ -3350,7 +3420,7 @@ void generate_files(int f_out, const char *local_name)
 	}
 
 	if ((need_retouch_dir_perms || need_retouch_dir_times)
-	 && dir_tweaking && (!inc_recurse || delete_during == 2))
+	 && dir_tweaking && (!inc_recurse || defer_dir_touch_up()))
 		touch_up_dirs(dir_flist, -1);
 
 	if (DEBUG_GTE(GENR, 1))

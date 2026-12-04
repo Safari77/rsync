@@ -59,6 +59,7 @@ int preserve_links = 0;
 int preserve_hard_links = 0;
 int preserve_acls = 0;
 int preserve_xattrs = 0;
+int preserve_fileflags = 0;
 int preserve_perms = 0;
 int preserve_executability = 0;
 int preserve_devices = 0;
@@ -120,6 +121,11 @@ int old_style_args = -1;
 int human_readable = 1;
 int recurse = 0;
 int mkpath_dest_arg = 0;
+int stream_source = 0;
+OFF_T stream_size = 0;
+int stream_timeout = 30;
+static int stream_timeout_given = 0;
+static char *stream_size_arg = NULL;
 int allow_inc_recurse = 1;
 int xfer_dirs = -1;
 int am_daemon = 0;
@@ -150,6 +156,7 @@ int ignore_non_existing_dirs = 0;
 int need_messages_from_generator = 0;
 int max_delete = INT_MIN;
 OFF_T max_size = -1;
+OFF_T file_transfer_budget = -1;
 OFF_T min_size = -1;
 int ignore_errors = 0;
 int modify_window = 0;
@@ -618,7 +625,7 @@ enum {OPT_SERVER = 1000, OPT_DAEMON, OPT_SENDER, OPT_EXCLUDE, OPT_EXCLUDE_FROM,
       OPT_USERMAP, OPT_GROUPMAP, OPT_CHOWN, OPT_BWLIMIT, OPT_STDERR,
       OPT_OLD_COMPRESS, OPT_NEW_COMPRESS, OPT_NO_COMPRESS, OPT_OLD_ARGS,
       OPT_STOP_AFTER, OPT_STOP_AT, OPT_NICE, OPT_NO_NICE, OPT_CHMOD_DEST,
-      OPT_PLACEMENT_LOG,
+      OPT_PLACEMENT_LOG, OPT_STREAM_TIMEOUT, OPT_FILE_TRANSFER_BUDGET,
       OPT_REFUSED_BASE = 9000};
 
 static struct poptOption long_options[] = {
@@ -664,6 +671,8 @@ static struct poptOption long_options[] = {
   {"xattrs",          'X', POPT_ARG_NONE,   0, 'X', 0, 0 },
   {"no-xattrs",        0,  POPT_ARG_VAL,    &preserve_xattrs, 0, 0, 0 },
   {"no-X",             0,  POPT_ARG_VAL,    &preserve_xattrs, 0, 0, 0 },
+  {"fileflags",        0,  POPT_ARG_VAL,    &preserve_fileflags, 1, 0, 0 },
+  {"no-fileflags",     0,  POPT_ARG_VAL,    &preserve_fileflags, 0, 0, 0 },
   {"times",           't', POPT_ARG_VAL,    &preserve_mtimes, 1, 0, 0 },
   {"no-times",         0,  POPT_ARG_VAL,    &preserve_mtimes, 0, 0, 0 },
   {"no-t",             0,  POPT_ARG_VAL,    &preserve_mtimes, 0, 0, 0 },
@@ -730,6 +739,7 @@ static struct poptOption long_options[] = {
   {"ignore-times",    'I', POPT_ARG_NONE,   &ignore_times, 0, 0, 0 },
   {"size-only",        0,  POPT_ARG_NONE,   &size_only, 0, 0, 0 },
   {"time-only",        0,  POPT_ARG_NONE,   &time_only, 0, 0, 0 },
+  {"file-transfer-budget", 0, POPT_ARG_STRING, 0, OPT_FILE_TRANSFER_BUDGET, 0, 0 },
   {"one-file-system", 'x', POPT_ARG_NONE,   0, 'x', 0, 0 },
   {"no-one-file-system",0, POPT_ARG_VAL,    &one_file_system, 0, 0, 0 },
   {"no-x",             0,  POPT_ARG_VAL,    &one_file_system, 0, 0, 0 },
@@ -742,6 +752,9 @@ static struct poptOption long_options[] = {
   {"max-size",         0,  POPT_ARG_STRING, &max_size_arg, OPT_MAX_SIZE, 0, 0 },
   {"min-size",         0,  POPT_ARG_STRING, &min_size_arg, OPT_MIN_SIZE, 0, 0 },
   {"max-alloc",        0,  POPT_ARG_STRING, &max_alloc_arg, 0, 0, 0 },
+  {"stream-source",    0,  POPT_ARG_NONE,   &stream_source, 0, 0, 0 },
+  {"stream-size",      0,  POPT_ARG_STRING, &stream_size_arg, 0, 0, 0 },
+  {"stream-timeout",   0,  POPT_ARG_INT,    &stream_timeout, OPT_STREAM_TIMEOUT, 0, 0 },
   {"sparse",          'S', POPT_ARG_VAL,    &sparse_files, 1, 0, 0 },
   {"no-sparse",        0,  POPT_ARG_VAL,    &sparse_files, 0, 0, 0 },
   {"no-S",             0,  POPT_ARG_VAL,    &sparse_files, 0, 0, 0 },
@@ -1540,6 +1553,59 @@ char *alt_dest_opt(int type)
 	}
 }
 
+static BOOL check_stream_options(int argc)
+{
+	const char *err;
+
+	if (!stream_source) {
+		if (!stream_size_arg && !stream_timeout_given)
+			return True;
+		err = "--stream-size and --stream-timeout require --stream-source";
+	} else if (am_server || am_daemon || argc != 2) {
+		err = "--stream-source requires one local source and one local destination";
+	} else if (file_transfer_budget >= 0) {
+		err = "--stream-source cannot be combined with --file-transfer-budget";
+#ifndef SUPPORT_STREAM_SOURCE
+	} else {
+		err = "--stream-source is not supported on this platform";
+#else
+	} else if (!stream_size_arg) {
+		err = "--stream-source requires --stream-size";
+	} else if (stream_timeout <= 0 || stream_timeout > INT_MAX / 1000) {
+		err = "--stream-source requires a positive --stream-timeout within the supported range";
+	} else if (protocol_version < 31) {
+		err = "--stream-source requires protocol 31 or newer";
+	} else if (inplace || append_mode || keep_partial || partial_dir || delay_updates
+		|| tmpdir || write_devices || make_backups || backup_dir || mkpath_dest_arg) {
+		err = "--stream-source requires a same-directory temporary file without partials or backups";
+	} else if (delete_mode || delete_before || delete_during || delete_after || delete_excluded || force_delete
+		|| remove_source_files || missing_args || read_batch || write_batch) {
+		err = "--stream-source cannot be combined with deletions, missing-arg handling or batch mode";
+	} else if (dry_run || list_only || always_checksum || size_only || time_only || update_only || update_links
+		|| ignore_existing || ignore_non_existing || ignore_non_existing_dirs
+		|| min_size >= 0 || max_size >= 0 || filter_list.head || cvs_exclude || prune_empty_dirs
+		|| skip_dir_marker || xfer_dirs >= 4) {
+		err = "--stream-source cannot be combined with transfer selection, listing or dry-run options";
+	} else if (relative_paths > 0 || files_from || basis_dir[0] || fuzzy_basis
+		|| remote_option_cnt || copy_as || copy_links || copy_dirlinks || copy_unsafe_links
+		|| copy_devices || insecure_links || confine_root || open_noatime
+		|| am_root < 0 || preserve_acls || preserve_xattrs || chmod_modes
+		|| io_timeout || stop_at_utime) {
+		err = "--stream-source does not support alternate paths, extended metadata or other timeout options";
+	} else {
+		/* Leave room for the matcher to advance beyond the last byte. */
+		stream_size = parse_size_arg(stream_size_arg, 'b', "stream-size", 0,
+					     SIZE_ARG_MAX - MAX_MAP_SIZE, False);
+		if (stream_size < 0)
+			return False;
+		ignore_times = 1;
+		return True;
+#endif
+	}
+	snprintf(err_buf, sizeof err_buf, "%s.\n", err);
+	return False;
+}
+
 /* Only leading parent components can refer to directories absent in a dry run. */
 static int valid_per_dir_basis(const char *path)
 {
@@ -1935,6 +2001,16 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 			min_size_arg = strdup(do_big_num(min_size, 0, NULL));
 			break;
 
+		case OPT_FILE_TRANSFER_BUDGET:
+			if (am_server || am_daemon) {
+				snprintf(err_buf, sizeof err_buf, "--file-transfer-budget requires a local copy\n");
+				goto cleanup;
+			}
+			arg = poptGetOptArg(pc);
+			if ((file_transfer_budget = parse_size_arg(arg, 'b', "file-transfer-budget", 0, -1, False)) < 0)
+				goto cleanup;
+			break;
+
 		case OPT_BWLIMIT: {
 			size_t rate_max = INT_MAX;
 			ssize_t bytes_max = SIZE_ARG_MAX;
@@ -2145,16 +2221,23 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 #endif
 
 		case OPT_STOP_AFTER: {
+			char *end;
 			long val;
 			arg = poptGetOptArg(pc);
 			stop_at_utime = time(NULL);
-			if ((val = atol(arg) * 60) <= 0 || LONG_MAX - val < stop_at_utime || (long)(time_t)val != val) {
+			val = strtol(arg, &end, 10);
+			if (end == arg || *end || val <= 0 || val > LONG_MAX / 60
+			 || LONG_MAX - (val *= 60) < stop_at_utime || (long)(time_t)val != val) {
 				snprintf(err_buf, sizeof err_buf, "invalid --stop-after value: %s\n", arg);
 				goto cleanup;
 			}
 			stop_at_utime += val;
 			break;
 		}
+
+		case OPT_STREAM_TIMEOUT:
+			stream_timeout_given = 1;
+			break;
 
 #ifdef HAVE_MKTIME
 		case OPT_STOP_AT:
@@ -2348,9 +2431,43 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 	if (fuzzy_basis > 1)
 		fuzzy_basis = basis_dir_cnt + 1;
 
+	if (preserve_fileflags) {
+#ifndef SUPPORT_FILEFLAGS
+		strlcpy(err_buf, "--fileflags is not supported by this build\n", sizeof err_buf);
+		goto cleanup;
+#else
+		const char *conflict = read_batch ? "--read-batch"
+		    : write_batch ? "--write-batch or --only-write-batch"
+		    : remote_option_cnt ? "--remote-option"
+		    : am_root < 0 ? "--fake-super"
+		    : make_backups || backup_dir ? "--backup or --backup-dir"
+		    : inplace || append_mode || write_devices ? "--inplace, --append or --write-devices"
+		    : keep_partial || partial_dir || delay_updates ? "--partial, --partial-dir or --delay-updates"
+		    : tmpdir ? "--temp-dir"
+		    : basis_dir_cnt ? alt_dest_opt(0)
+		    : preserve_hard_links ? "--hard-links"
+		    : copy_devices ? "--copy-devices"
+		    : keep_dirlinks ? "--keep-dirlinks"
+		    : insecure_links ? "--insecure-links" : NULL;
+		if (am_server || am_daemon) {
+			strlcpy(err_buf, "--fileflags is only supported for local transfers\n", sizeof err_buf);
+			goto cleanup;
+		}
+		if (conflict) {
+			snprintf(err_buf, sizeof err_buf, "--fileflags cannot be combined with %s\n", conflict);
+			goto cleanup;
+		}
+#endif
+	}
+
 	/* Don't let the client reset protect_args if it was already processed */
 	if (orig_protect_args == 2 && am_server)
 		protect_args = orig_protect_args;
+
+	if (file_transfer_budget >= 0 && (am_server || am_daemon)) {
+		snprintf(err_buf, sizeof err_buf, "--file-transfer-budget requires a local copy\n");
+		goto cleanup;
+	}
 
 	if (per_dir_basis && (am_server || am_daemon)) {
 		snprintf(err_buf, sizeof err_buf, "%s requires a local transfer\n", alt_dest_opt(0));
@@ -2365,6 +2482,8 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 
 	/* Only the remote server will read a second argument vector. */
 	if (protect_args == 1 && am_server && !local_server) {
+		if (!check_stream_options(0))
+			goto cleanup;
 		poptFreeContext(pc);
 		return 1;
 	}
@@ -2376,6 +2495,8 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 	 * make a copy of the array and then do an immediate cleanup. */
 	argv = poptGetArgs(pc);
 	argc = count_args(argv);
+	if (!check_stream_options(argc))
+		goto cleanup;
 	if (!argc) {
 		*argv_p = empty_argv;
 		*argc_p = 0;
@@ -2935,6 +3056,16 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 				goto cleanup;
 			}
 		}
+	}
+
+	if (file_transfer_budget >= 0
+	 && (list_only || delete_mode || missing_args == 2 || force_delete || remove_source_files
+	  || inplace || keep_partial || make_backups || tmpdir || basis_dir_cnt || fuzzy_basis
+	  || preserve_hard_links || copy_devices || read_batch || write_batch || remote_option_cnt)) {
+		snprintf(err_buf, sizeof err_buf,
+			 "--file-transfer-budget requires ordinary local temporary-file transfers;"
+			 " deletion, backup, partial, basis, device, hard-link and batch modes are incompatible\n");
+		goto cleanup;
 	}
 
 	if (placement_log && (list_only || inplace || tmpdir || backup_dir || keep_dirlinks
