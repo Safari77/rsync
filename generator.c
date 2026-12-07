@@ -464,7 +464,7 @@ static BOOL destination_link_is_newer(const STRUCT_STAT *dest, const struct file
 	}
 #ifdef ST_MTIME_NSEC
 	if (dest->st_mtime == source->modtime && modify_window < 0 && protocol_version >= 31)
-		return dest->ST_MTIME_NSEC > F_MOD_NSEC_or_0(source);
+		return dest->ST_MTIME_NSEC > (int64)F_MOD_NSEC_or_0(source);
 #endif
 	return False;
 }
@@ -576,7 +576,7 @@ int unchanged_attrs(const char *fname, struct file_struct *file, stat_x *sxp)
 	return 1;
 }
 
-void itemize(const char *fnamecmp, struct file_struct *file, int ndx, int statret,
+void itemize(UNUSED(const char *fnamecmp), struct file_struct *file, int ndx, int statret,
 	     stat_x *sxp, int32 iflags, uchar fnamecmp_type,
 	     const char *xname)
 {
@@ -2231,7 +2231,7 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 		if (preserve_fileflags && statret == 0 && stype != FT_DIR) {
 			if (is_dir < 0)
 				goto cleanup;
-			rprintf(FERROR_XFER, "--fileflags refuses to replace a non-directory with %s\n",
+			rprintf(FERROR_XFER, "--preserve-nodump refuses to replace a non-directory with %s\n",
 				full_fname(fname));
 			goto skipping_dir_contents;
 		}
@@ -2586,7 +2586,7 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
       }
       /* Do not remove the old entry before the receiver can set the staged flags. */
       if (preserve_fileflags) {
-          rprintf(FERROR_XFER, "--fileflags refuses to replace a non-regular file with %s\n",
+          rprintf(FERROR_XFER, "--preserve-nodump refuses to replace a non-regular file with %s\n",
               full_fname(fname));
           goto cleanup;
       }

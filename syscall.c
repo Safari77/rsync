@@ -172,6 +172,7 @@ int filesfrom_owner_walk_active(void)
 	    && (!copy_links || filesfrom_owner_walk_override);
 }
 
+#if defined AT_FDCWD && defined O_NOFOLLOW && defined O_DIRECTORY
 /* The root an operator/peer-supplied path must stay under, or NULL when nothing
  * is confined.  A daemon has the served module; a server launched by a wrapper
  * with its own restricted directory (rrsync) gets one from --confine-root.
@@ -232,6 +233,7 @@ static const char *fd_pin_tail(const char *p)
     s += 3;
     return (*s == '\0' || *s == '/') ? s : NULL;
 }
+#endif
 
 /* Ensure link target is prefixed when munge_symlinks is enabled.
  * Returns the pointer to the target to use (either lnk itself or buf).
@@ -255,6 +257,7 @@ static const char *munge_symlink_target(const char *lnk, char *buf, size_t bufle
 	return lnk;
 }
 
+#if defined AT_FDCWD && defined O_NOFOLLOW && defined O_DIRECTORY
 /* An EXACT pin entry, such as "/proc/self/fd/7" or "/dev/fd/7", whose target is
  * what confinement must judge.  rrsync also writes a pinned parent as
  * ".../fd/7/<leaf>", but the walk resolves the magic link itself and checks the
@@ -386,6 +389,7 @@ static int abspath_step(char *abspath, size_t cap, const char *comp, size_t comp
 	memcpy(abspath + off, comp, comp_len + 1);
 	return 0;
 }
+#endif
 
 /* Return the length of a //server/share root, or 0 when path is not a
  * complete UNC path.  Kept platform-independent so the parser is testable on
@@ -2154,10 +2158,11 @@ static int chmod_inode(int fd, mode_t mode, enum chmod_policy policy)
  * dir that becomes a FIFO is still opened.  O_NOFOLLOW rejects symlinks, not
  * type changes.  Constraining the open to the observed type would close that;
  * it is not done here. */
+#ifdef AT_FDCWD
 static int do_fchmodat_nofollow(int dfd, const char *name, mode_t mode, enum chmod_policy policy)
 {
 	(void)policy;
-#if defined AT_FDCWD && defined AT_SYMLINK_NOFOLLOW
+#ifdef AT_SYMLINK_NOFOLLOW
 	mode &= CHMOD_BITS;
 # ifdef O_NOFOLLOW
 	{
@@ -2267,6 +2272,7 @@ static int do_fchmodat_nofollow(int dfd, const char *name, mode_t mode, enum chm
 	return 1;
 #endif
 }
+#endif
 
 /*
   Symlink-race-safe variant of do_chmod() for receiver-side use.
@@ -2688,6 +2694,8 @@ int do_mkstemp(char *template, mode_t perms)
 #endif
 		return fd;
 	}
+#elif defined AT_FDCWD && defined O_NOFOLLOW
+	return do_mkstemp_atfd(AT_FDCWD, template, perms);
 #else
 	if (!mktemp(template))
 		return -1;
@@ -3172,6 +3180,8 @@ OFF_T do_fallocate(int fd, OFF_T offset, OFF_T length)
  * changed to be at pos + len. */
 int do_punch_hole(int fd, OFF_T pos, OFF_T len)
 {
+	static const char zeros[4096];
+
 #ifdef HAVE_FALLOCATE
 # ifdef HAVE_FALLOC_FL_PUNCH_HOLE
 	if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, pos, len) == 0) {
@@ -3187,22 +3197,19 @@ int do_punch_hole(int fd, OFF_T pos, OFF_T len)
 		return 0;
 	}
 # endif
-#else
-	(void)pos;
 #endif
-	{
-		char zeros[4096];
-		memset(zeros, 0, sizeof zeros);
-		while (len > 0) {
-			int chunk = len > (int)sizeof zeros ? (int)sizeof zeros : len;
-			int wrote = write(fd, zeros, chunk);
-			if (wrote <= 0) {
-				if (wrote < 0 && errno == EINTR)
-					continue;
-				return -1;
-			}
-			len -= wrote;
+	(void)pos;
+	while (len > 0) {
+		size_t chunk = len > (OFF_T)sizeof zeros ? sizeof zeros : (size_t)len;
+		ssize_t wrote = write(fd, zeros, chunk);
+		if (wrote <= 0) {
+			if (wrote < 0 && errno == EINTR)
+				continue;
+			if (wrote == 0)
+				errno = EIO;
+			return -1;
 		}
+		len -= wrote;
 	}
 	return 0;
 }
@@ -3991,6 +3998,7 @@ int secure_mkstemp(char *template, mode_t perms, int operator_path)
 {
 #if !defined(O_NOFOLLOW) || !defined(O_DIRECTORY) || !defined(AT_FDCWD)
 	/* Fall back to regular mkstemp on old systems */
+	(void)operator_path;
 	return do_mkstemp(template, perms);
 #else
 	char *lastslash;

@@ -359,7 +359,10 @@ static int itemize_changes = 0;
 static int refused_delete, refused_archive_part, refused_compress;
 static int refused_partial, refused_progress, refused_delete_before;
 static int refused_delete_during;
-static int refused_inplace, refused_no_iconv;
+static int refused_inplace;
+#ifdef ICONV_OPTION
+static int refused_no_iconv;
+#endif
 static BOOL usermap_via_chown, groupmap_via_chown;
 static char *outbuf_mode;
 static char *bwlimit_arg, *max_size_arg, *min_size_arg;
@@ -671,8 +674,8 @@ static struct poptOption long_options[] = {
   {"xattrs",          'X', POPT_ARG_NONE,   0, 'X', 0, 0 },
   {"no-xattrs",        0,  POPT_ARG_VAL,    &preserve_xattrs, 0, 0, 0 },
   {"no-X",             0,  POPT_ARG_VAL,    &preserve_xattrs, 0, 0, 0 },
-  {"fileflags",        0,  POPT_ARG_VAL,    &preserve_fileflags, 1, 0, 0 },
-  {"no-fileflags",     0,  POPT_ARG_VAL,    &preserve_fileflags, 0, 0, 0 },
+  {"preserve-nodump",  0,  POPT_ARG_VAL,    &preserve_fileflags, 1, 0, 0 },
+  {"no-preserve-nodump", 0, POPT_ARG_VAL,   &preserve_fileflags, 0, 0, 0 },
   {"times",           't', POPT_ARG_VAL,    &preserve_mtimes, 1, 0, 0 },
   {"no-times",         0,  POPT_ARG_VAL,    &preserve_mtimes, 0, 0, 0 },
   {"no-t",             0,  POPT_ARG_VAL,    &preserve_mtimes, 0, 0, 0 },
@@ -1192,8 +1195,10 @@ static void set_refuse_options(void)
 				refused_progress = op->val;
 			else if (strcmp("inplace", op->longName) == 0)
 				refused_inplace = op->val;
+#ifdef ICONV_OPTION
 			else if (strcmp("no-iconv", op->longName) == 0)
 				refused_no_iconv = op->val;
+#endif
 			break;
 		}
 	}
@@ -1388,7 +1393,10 @@ static time_t parse_time(const char *arg)
 			return (time_t)-1;
 		n = 0;
 		do {
-			n = n * 10 + *cp++ - '0';
+			int digit = *cp++ - '0';
+			if (n > (INT_MAX - digit) / 10)
+				return (time_t)-1;
+			n = n * 10 + digit;
 		} while (isDigit(cp));
 		if (*cp == ':')
 			in_date = 0;
@@ -2433,7 +2441,7 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 
 	if (preserve_fileflags) {
 #ifndef SUPPORT_FILEFLAGS
-		strlcpy(err_buf, "--fileflags is not supported by this build\n", sizeof err_buf);
+		strlcpy(err_buf, "--preserve-nodump is not supported by this build\n", sizeof err_buf);
 		goto cleanup;
 #else
 		const char *conflict = read_batch ? "--read-batch"
@@ -2450,11 +2458,11 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 		    : keep_dirlinks ? "--keep-dirlinks"
 		    : insecure_links ? "--insecure-links" : NULL;
 		if (am_server || am_daemon) {
-			strlcpy(err_buf, "--fileflags is only supported for local transfers\n", sizeof err_buf);
+			strlcpy(err_buf, "--preserve-nodump is only supported for local transfers\n", sizeof err_buf);
 			goto cleanup;
 		}
 		if (conflict) {
-			snprintf(err_buf, sizeof err_buf, "--fileflags cannot be combined with %s\n", conflict);
+			snprintf(err_buf, sizeof err_buf, "--preserve-nodump cannot be combined with %s\n", conflict);
 			goto cleanup;
 		}
 #endif
