@@ -2,6 +2,9 @@
 
 ## Enhancements
 
+- Add `--fuzzy-tree` to find a read-only delta basis elsewhere in the
+  destination for a missing or renamed file. This does not change file
+  placement or deletion timing.
 - Add local FIFO transfers on supported Linux builds with `--stream-source`.
   Require an exact byte count and EOF before replacing a regular destination.
 - Add `--preserve-nodump` to preserve the native `nodump` flag on regular files and
@@ -59,6 +62,9 @@
 
 ## Bug fixes
 
+- Do not let a vanished source file (exit 24) hide a separate transfer error
+  (exit 23), such as a failure to write a file's extended attributes.
+
 - Restore nested Unix sockets under `--specials` on platforms where rsync can
   bind through a checked destination directory descriptor.
 - Fixed `-X` transfers of user xattrs on NetBSD by using the native BSD
@@ -71,6 +77,8 @@
   transfer.
 - Report buffered diagnostic and logfile write failures instead of returning
   success after dropping output.
+- Report a read error on a forwarded `--files-from` list instead of treating
+  the last bytes read as a complete filename and reporting success.
 - Preserve directories and their requested attributes in `--backup-dir`
   when removing them during a deletion pass. Leave the original directory
   in place if its backup fails.

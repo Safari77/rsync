@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,36 +16,27 @@ diagnostics = runpy.run_path(str(Path(__file__).with_name('diagnostics.py')))
 
 
 class Diagnostics(unittest.TestCase):
-    @unittest.skipUnless(os.name == 'posix' and shutil.which('sh'), 'macOS setup test needs POSIX sh')
-    def test_macos_setup_uses_resolved_prefixes(self):
-        setup = Path(__file__).with_name('prepare-macos.sh').resolve()
-        with tempfile.TemporaryDirectory(prefix='rsync-brew-') as directory:
-            root = Path(directory)
-            keg = root / 'keg'
-            keg.mkdir()
-            for formula in ('openssl@3', 'zstd', 'lz4', 'libidn2'):
-                (root / formula).symlink_to(keg, target_is_directory=True)
-            brew = root / 'brew'
-            brew.write_text(
-                '#!/bin/sh\n'
-                'case "$1" in\n'
-                '    --prefix)\n'
-                '        [ "$#" -eq 2 ] || exit 97\n'
-                '        [ "$2" != "$FAIL_FORMULA" ] || exit 29\n'
-                '        case "$2" in openssl) set -- "$1" openssl@3 ;; esac\n'
-                '        printf "%s/%s\\n" "$BREW_ROOT" "$2" ;;\n'
-                '    install) shift; printf "%s\\n" "$@" ;;\n'
-                '    *) exit 97 ;;\n'
-                'esac\n', encoding='ascii')
-            brew.chmod(0o755)
-            env = dict(os.environ, PATH=os.pathsep.join((str(root), os.environ['PATH'])),
-                       BREW_ROOT=str(root), FAIL_FORMULA='')
-            result = subprocess.run(['sh', str(setup)], env=env, capture_output=True, timeout=10)
-            self.assertEqual((result.returncode, result.stdout, result.stderr),
-                             (0, b'automake\nxxhash\n', b''))
-            result = subprocess.run(['sh', str(setup)], env=dict(env, FAIL_FORMULA='openssl'),
-                                    capture_output=True, timeout=10)
-            self.assertEqual((result.returncode, result.stdout), (29, b''))
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('sh', path=os.defpath), 'macOS setup test needs POSIX sh')
+    def test_macos_xxhash_provisioning(self):
+        fixture = Path(__file__).with_name('test-prepare-macos.sh').resolve()
+        with tempfile.TemporaryDirectory(prefix='rsync-brew-') as directory, tempfile.TemporaryFile() as log:
+            with subprocess.Popen(['sh', str(fixture), directory], cwd=directory, env={'PATH': os.defpath},
+                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                  start_new_session=True) as proc:
+                try:
+                    status = proc.wait(timeout=60)
+                except subprocess.TimeoutExpired as error:
+                    status = str(error)
+                finally:
+                    if proc.returncode is None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.wait()
+            if status != 0:
+                log.seek(max(0, log.seek(0, os.SEEK_END) - 16384))
+                self.fail(f'macOS setup fixture: {status}\n' + log.read().decode(errors='replace'))
 
     @unittest.skipUnless(os.name == 'posix' and shutil.which('bash') and shutil.which('sh'),
                          'VM SSH test needs POSIX, bash and sh')

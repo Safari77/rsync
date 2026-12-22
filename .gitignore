@@ -62,6 +62,7 @@ aclocal.m4
 /getfsdev
 /dirfd-probe
 /simdtest
+/sve-roll-bench
 /t_acl
 /t_chmod_secure
 /t_clean_fname
@@ -71,6 +72,7 @@ aclocal.m4
 /t_iwildmatch
 /t_rename_secure
 /t_safe_arg
+/t_fuzzy_index
 /t_safe_arg_main
 /t_secure_relpath
 /t_symlink_secure

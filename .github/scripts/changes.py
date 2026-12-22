@@ -99,13 +99,15 @@ def script(selected, name):
         enable(selected, *OUTPUTS)
     elif base == 'check-results' and not test:
         enable(selected, *OUTPUTS)
-    elif test and base in ('check-results', 'results', 'changes'):
+    elif test and base in ('check-results', 'results', 'changes', 'prepare-macos'):
         enable(selected, 'diagnostics')
     elif base == 'check-platform':
         enable(selected, 'linux', 'macos', 'other', 'diagnostics')
     elif base == 'installcheck':
         enable(selected, 'linux', 'diagnostics')
     elif name == 'install-cygwin.ps1':
+        enable(selected, 'other', 'interoperability', 'diagnostics')
+    elif name == 'test-install-cygwin.ps1':
         enable(selected, 'other', 'diagnostics')
     elif name == 'prepare-macos.sh':
         enable(selected, 'macos', 'interoperability', 'diagnostics')
@@ -174,6 +176,8 @@ def select(paths):
             workflow(selected, parsed.name)
         elif parsed.parent == PurePosixPath('.github/scripts'):
             script(selected, parsed.name)
+        elif path.startswith('.github/actions/cache-cygwin/'):
+            enable(selected, 'other', 'interoperability', 'diagnostics')
         elif path.startswith(('.github/actions/interoperability/',
                               '.github/actions/interop-upload/')):
             enable(selected, 'interoperability', 'diagnostics')

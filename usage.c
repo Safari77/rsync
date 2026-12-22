@@ -97,6 +97,11 @@ static void print_info_flags(enum logcode f)
 #endif
 			"inplace",
 
+#ifndef SUPPORT_FUZZY_TREE
+		"no "
+#endif
+			"fuzzy-tree",
+
 #ifndef HAVE_FTRUNCATE
 		"no "
 #endif
@@ -177,6 +182,10 @@ static void print_info_flags(enum logcode f)
 		"no "
 #endif
 			"SIMD-roll",
+
+#ifdef USE_ROLL_SVE
+		roll_sve_available() ? "SVE-roll" : "no SVE-roll",
+#endif
 
 #ifndef USE_ROLL_ASM
 		"no "
