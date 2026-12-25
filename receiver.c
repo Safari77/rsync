@@ -888,6 +888,9 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 	const char *parent_dirname = "";
 #endif
 	int ndx, recv_ok, one_inplace, write_to_device;
+#ifdef SUPPORT_HARD_LINKS
+	int hlink_ndx = -1;
+#endif
 
 	reset_basis_parent_cache();
 
@@ -913,6 +916,14 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 
 		cleanup_disable();
 
+#ifdef SUPPORT_HARD_LINKS
+		/* Sent after any MSG_SUCCESS or MSG_REDO for the same file */
+		if (hlink_ndx >= 0) {
+			send_msg_int(MSG_HLINK_RECV, hlink_ndx);
+			hlink_ndx = -1;
+		}
+#endif
+
 		/* This call also sets cur_flist. */
 		ndx = read_ndx_and_attrs(f_in, f_out, &iflags, &fnamecmp_type,
 					 xname, &xlen);
@@ -925,6 +936,9 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 			if (inc_recurse && first_flist) {
 				if (read_batch) {
 					ndx = first_flist->used + first_flist->ndx_start;
+					/* The batch has no more resends for this list, and
+					 * the generator waits for every file it owes */
+					we_want_redo(ndx);
 					gen_wants_ndx(ndx, first_flist->flist_num);
 				}
 				flist_free(first_flist);
@@ -933,6 +947,8 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 			} else if (read_batch && first_flist) {
 				ndx = first_flist->used;
 				gen_wants_ndx(ndx, first_flist->flist_num);
+				if (phase > 0) /* the resends were in phase 1 */
+					we_want_redo(ndx);
 			}
 #ifdef SUPPORT_FUZZY_TREE
 			if (fuzzy_tree && phase == 0)
@@ -1071,6 +1087,10 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 				discard_receive_data(f_in, file);
 			continue;
 		}
+#ifdef SUPPORT_HARD_LINKS
+		if (!inc_recurse && phase && preserve_hard_links && F_IS_HLINKED(file))
+			hlink_ndx = ndx;
+#endif
 		if (write_batch < 0) {
 			log_item(FCLIENT, file, iflags, NULL);
 			if (!am_server)
@@ -1470,7 +1490,7 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 			}
 		} else if (keep_partial && partialptr && (!one_inplace || delay_updates)) {
 			if (!handle_partial_dir(partialptr, PDIR_CREATE)) {
-				rprintf(FERROR,
+				rprintf(FERROR_XFER,
 					"Unable to create partial-dir for %s -- discarding %s.\n",
 					local_name ? local_name : f_name(file, NULL),
 					recv_ok ? "completed file" : "partial file");
